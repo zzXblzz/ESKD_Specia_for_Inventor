@@ -16,6 +16,7 @@ namespace GroupSpecB
         public const string ClientId = "{6B3C2E1A-8F4D-4C9B-A7E2-3D51B0C4F7A9}";
         Application app;
         ButtonDefinition button;
+        ButtonDefinition renameViewsButton;
         ApplicationEvents appEvents;
         UserInputEvents inputEvents;
 
@@ -29,6 +30,13 @@ namespace GroupSpecB
                 "Спецификация по ГОСТ 2.106 (одна 3D-модель) или групповая по ГОСТ 2.113-75, вариант Б (несколько исполнений); тип переключается в редакторе",
                 "Спецификация ГОСТ 2.106 / групповая ГОСТ 2.113", small, large, ButtonDisplayEnum.kAlwaysDisplayText);
             button.OnExecute += OnExecute;
+            renameViewsButton = app.CommandManager.ControlDefinitions.AddButtonDefinition(
+                "Переименовать виды на чертеже", "GroupSpecB_RenameViews", CommandTypesEnum.kShapeEditCmdType, ClientId,
+                "Виды с показанной меткой, в которой есть идентификатор вида, получают буквы А, Б, В… по ГОСТ 2.305 / 2.316 " +
+                "(без Ё, З, Й, О, Х, Ч, Ъ, Ы, Ь) по порядку листов и создания видов. Отменяется одним Ctrl+Z.",
+                "Переименовать виды на чертеже", IconConverter.ToPicture(MakeViewsIcon(16)), IconConverter.ToPicture(MakeViewsIcon(32)),
+                ButtonDisplayEnum.kAlwaysDisplayText);
+            renameViewsButton.OnExecute += OnRenameViews;
             AddToRibbons();
             appEvents = app.ApplicationEvents;
             appEvents.OnSaveDocument += OnSaveDocument;
@@ -168,6 +176,12 @@ namespace GroupSpecB
                     bool has = false;
                     foreach (CommandControl c in panel.CommandControls) if (c.InternalName == button.InternalName) has = true;
                     if (!has) panel.CommandControls.AddButton(button, true, true, "", false);
+                    if (p[0] == "Drawing")
+                    {
+                        bool hasRename = false;
+                        foreach (CommandControl c in panel.CommandControls) if (c.InternalName == renameViewsButton.InternalName) hasRename = true;
+                        if (!hasRename) panel.CommandControls.AddButton(renameViewsButton, true, true, "", false);
+                    }
                 }
                 catch (Exception ex) { Log.Write("Кнопка на ленте", ex); }
             }
@@ -241,6 +255,29 @@ namespace GroupSpecB
             }
         }
 
+        /// <summary>«Переименовать виды на чертеже» — без редактора спецификации.</summary>
+        void OnRenameViews(NameValueMap context)
+        {
+            const string title = "Переименовать виды на чертеже";
+            try
+            {
+                DrawingDocument dwg = ActiveDrawing();
+                if (dwg == null)
+                {
+                    MessageBox.Show("Откройте чертёж.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                string msg = DrawingViewNames.Rename(app, dwg);
+                Log.Write(title + ": " + msg);
+                MessageBox.Show(new InventorWindow(app), msg, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                Log.Write(title, ex);
+                MessageBox.Show(ex.Message + "\r\n\r\n" + ex.StackTrace, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         public void Deactivate()
         {
             if (txTimer != null) { txTimer.Stop(); txTimer.Tick -= OnTxTimer; txTimer.Dispose(); txTimer = null; }
@@ -259,6 +296,7 @@ namespace GroupSpecB
                 inputEvents = null;
             }
             if (button != null) { button.OnExecute -= OnExecute; Marshal.ReleaseComObject(button); button = null; }
+            if (renameViewsButton != null) { renameViewsButton.OnExecute -= OnRenameViews; Marshal.ReleaseComObject(renameViewsButton); renameViewsButton = null; }
             app = null;
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -285,6 +323,29 @@ namespace GroupSpecB
                 }
                 using (Font f = new Font("Arial", 3.6f * s, FontStyle.Bold, GraphicsUnit.Pixel))
                     g.DrawString("ГС", f, Brushes.DarkRed, 1.5f * s, 0.2f * s);
+            }
+            return b;
+        }
+
+        /// <summary>Значок «Переименовать виды»: рамка вида с буквой «А».</summary>
+        static Bitmap MakeViewsIcon(int size)
+        {
+            Bitmap b = new Bitmap(size, size);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                float s = size / 16f;
+                using (Pen pen = new Pen(Color.FromArgb(40, 70, 140), Math.Max(1f, s)))
+                {
+                    g.FillRectangle(Brushes.White, 1 * s, 4 * s, 14 * s, 11 * s);
+                    g.DrawRectangle(pen, 1 * s, 4 * s, 14 * s - 1, 11 * s - 1);
+                }
+                using (Font f = new Font("Arial", 7f * s, FontStyle.Bold, GraphicsUnit.Pixel))
+                    g.DrawString("А", f, Brushes.DarkRed, 0.5f * s, -1f * s);
+                using (Font f = new Font("Arial", 5f * s, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (Brush br = new SolidBrush(Color.FromArgb(40, 70, 140)))
+                    g.DrawString("Б", f, br, 7f * s, 7f * s);
             }
             return b;
         }
