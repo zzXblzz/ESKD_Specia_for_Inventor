@@ -43,6 +43,7 @@ static class UnitTests
         Run("Свободные строки между разделами", Gaps);
         Run("Повторное чтение BOM, сохранение и загрузка из BOM", Reload);
         Run("Ссылки «поз.» в текстах чертежа", PosRefs);
+        Run("Буквенные обозначения видов", ViewLetterNames);
         Console.WriteLine("Пройдено: " + passed + ", ошибок: " + failed);
         return failed == 0 ? 0 : 1;
     }
@@ -125,6 +126,24 @@ static class UnitTests
         List<string> used = new List<string>();
         PosRefText.Replace("поз.12, 33 и 3", map, used);
         Eq("12,3", string.Join(",", used), "заменённые номера");
+    }
+
+    static void ViewLetterNames()
+    {
+        Eq(24, ViewLetters.Alphabet.Length, "24 буквы");
+        foreach (char c in "ЁЗЙОХЧЪЫЬ") Check(ViewLetters.Alphabet.IndexOf(c) < 0, "нет буквы " + c);
+        Eq("А", ViewLetters.Letter(0), "первая");
+        Eq("И", ViewLetters.Letter(7), "после Ж — И (без З)");
+        Eq("П", ViewLetters.Letter(12), "после Н — П (без О)");
+        Eq("Я", ViewLetters.Letter(23), "последняя");
+        Eq("А1", ViewLetters.Letter(24), "с индексом");
+        Eq("Б2", ViewLetters.Letter(49), "второй индекс");
+        Eq("А,Б,В", string.Join(",", ViewLetters.Plan(new[] { "В", "Д", "Вид7" }, null)), "по порядку без пропусков");
+        Eq("А,В,Г", string.Join(",", ViewLetters.Plan(new[] { "Б", "А", "В" }, new[] { "б" })), "занятая буква пропускается");
+        Check(ViewLetters.LabelHasViewName("<DrawingViewName/> (<DrawingViewScale/>)"), "идентификатор в метке");
+        Check(ViewLetters.LabelHasViewName("Вид <drawingviewname />"), "регистр тега");
+        Check(!ViewLetters.LabelHasViewName("Вид сверху"), "без идентификатора");
+        Check(!ViewLetters.LabelHasViewName(null), "пустая метка");
     }
 
     static void Reload()
