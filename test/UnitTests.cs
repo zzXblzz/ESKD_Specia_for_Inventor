@@ -28,6 +28,7 @@ static class UnitTests
         Run("Количество", FormatQty);
         Run("Слияние строк и единицы измерения", MergeUnits);
         Run("Подписи граф исполнений", ExecutionLabels);
+        Run("Исполнения с буквенным индексом «-К.01» и порядок граф", LetterExecutions);
         Run("Позиции и резерв между разделами", Positions);
         Run("Варианты одной детали по возрастанию обозначения", VariantOrder);
         Run("Сокращение «-02» только для обозначений ЕСКД", Abbreviation);
@@ -103,6 +104,56 @@ static class UnitTests
         Eq("АБВГ.123456.789", SpecLogic.WithoutExecution("АБВГ.123456.789-01"), "обозначение фабрики без «-01»");
         Eq("АБВГ.123456.789", SpecLogic.WithoutExecution("АБВГ.123456.789"), "основное исполнение не меняется");
         Eq("DIN 6921-8", SpecLogic.WithoutExecution("DIN 6921-8"), "«DIN 6921-8» не меняется");
+        Check(SpecLogic.SplitExecution("100.32.07.00.00-К.01", out b, out n), "100.32.07.00.00-К.01 — исполнение");
+        Eq("100.32.07.00.00", b, "базовое обозначение -К.01");
+        Eq("К.01", n, "номер исполнения К.01");
+        Check(SpecLogic.SplitExecution("100.32.07.00.00-К", out b, out n), "100.32.07.00.00-К — исполнение");
+        Eq("К", n, "номер исполнения К");
+        Eq("100.32.07.00.00", SpecLogic.WithoutExecution("100.32.07.00.00-К.02СБ"), "обозначение без «-К.02» и кода СБ");
+        Check(!SpecLogic.SplitExecution("Шайба 8 ГОСТ 11371-А", out b, out n), "наименование с пробелами — не исполнение");
+    }
+
+    static void LetterExecutions()
+    {
+        string bs = "100.32.07.00.00";
+        string[] des = { bs + "-К.02", bs + "-02", bs + "-К", bs, bs + "-К.01", bs + "-01" };
+        List<ExecutionBom> boms = new List<ExecutionBom>();
+        foreach (string d in des) boms.Add(Bom(Exec(d), Item("x", "100.32.07.00.01", "Деталь", Sections.Parts, "1"),
+                                                         Item(d == bs ? "m" : "k", d == bs ? "100.32.07.00.02" : "100.32.07.00.02-К", "Планка", Sections.Parts, "1")));
+        SpecData data = Merge(boms.ToArray());
+        List<string> labels = new List<string>();
+        foreach (Execution e in data.Executions) labels.Add(e.Label);
+        Eq("–,01,02,К,К.01,К.02", string.Join(",", labels), "графы: цифровые, затем с буквенным индексом");
+        Eq(bs, SpecLogic.BaseDesignation(data), "базовое обозначение");
+        Eq(bs, SpecLogic.SpecifiedDesignation(data), "обозначение групповой спецификации");
+        // варианты одной детали «…00.02» и «…00.02-К» — подряд
+        List<SpecRow> parts = data.Rows.FindAll(r => r.Section == Sections.Parts);
+        Eq("100.32.07.00.02-К", parts[parts.Count - 1].Designation, "вариант «-К» после основного");
+
+        // порядок граф задан вручную и сохраняется при повторном чтении BOM и в XML
+        Execution k = data.Executions.Find(e => e.Label == "К");
+        Check(SpecLogic.MoveExecution(data, k, -1), "перемещение выше");
+        Check(SpecLogic.MoveExecution(data, k, -1), "перемещение выше ещё раз");
+        Check(!SpecLogic.MoveExecution(data, data.Executions[0], -1), "первое выше не перемещается");
+        data = SpecData.FromXml(data.ToXml());
+        Check(data.ManualExecOrder, "признак порядка сохранён в XML");
+        List<ExecutionBom> again = new List<ExecutionBom>();
+        foreach (string d in des) again.Add(Bom(Exec(d), Item("x", "100.32.07.00.01", "Деталь", Sections.Parts, "1")));
+        again.Add(Bom(Exec(bs + "-03"), Item("x", "100.32.07.00.01", "Деталь", Sections.Parts, "1")));
+        SpecLogic.Merge(data, again);
+        labels.Clear();
+        foreach (Execution e in data.Executions) labels.Add(e.Label);
+        Eq("–,К,01,02,К.01,К.02,03", string.Join(",", labels), "порядок пользователя, новое исполнение — в конце");
+        SpecLogic.SortExecutions(data);
+        labels.Clear();
+        foreach (Execution e in data.Executions) labels.Add(e.Label);
+        Eq("–,01,02,03,К,К.01,К.02", string.Join(",", labels), "«По обозначению»");
+        Check(!data.ManualExecOrder, "порядок снова по обозначению");
+
+        // основное исполнение — первая графа: строки, которых в нём нет, идут после
+        Execution k1 = data.Executions.Find(e => e.Label == "К.01");
+        while (data.Executions[0] != k1) SpecLogic.MoveExecution(data, k1, -1);
+        Eq("К.01", data.Executions[0].Label, "«К.01» — первая графа");
     }
 
     static void PosRefs()

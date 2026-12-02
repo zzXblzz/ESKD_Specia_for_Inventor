@@ -172,6 +172,10 @@ namespace GroupSpecB
             ToolStrip tsEx = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden };
             tsEx.Items.Add(Btn("Добавить исполнение (3D-модель)…", "Добавить сборку исполнения (.iam)", OnAddExecution));
             tsEx.Items.Add(Btn("Удалить добавленное исполнение", "Убрать исполнение, добавленное вручную", OnRemoveExecution));
+            tsEx.Items.Add(new ToolStripSeparator());
+            tsEx.Items.Add(Btn("▲ Выше", "Переместить исполнение левее в графах «Кол. на исполн.» (первое — основное исполнение). Порядок сохраняется в чертеже", (s, e) => MoveExecution(-1)));
+            tsEx.Items.Add(Btn("▼ Ниже", "Переместить исполнение правее в графах «Кол. на исполн.». Порядок сохраняется в чертеже", (s, e) => MoveExecution(1)));
+            tsEx.Items.Add(Btn("По обозначению", "Порядок граф по обозначению: основное, -01, -02 …, затем с буквенным индексом -К, -К.01 …", OnSortExecutions));
             tpExec.Controls.Add(execGrid);
             tpExec.Controls.Add(tsEx);
             Panel baseBar = new Panel { Dock = DockStyle.Bottom, Height = 34 };
@@ -663,6 +667,40 @@ namespace GroupSpecB
             }
             OnRefresh(sender, e);
         }
+        Execution CurrentExecution()
+        {
+            if (execGrid.CurrentRow != null) return execGrid.CurrentRow.Tag as Execution;
+            foreach (DataGridViewCell c in execGrid.SelectedCells) return execGrid.Rows[c.RowIndex].Tag as Execution;
+            return null;
+        }
+
+        void MoveExecution(int dir)
+        {
+            Commit();
+            Execution ex = CurrentExecution();
+            if (ex == null) { SetStatus("Выделите исполнение."); return; }
+            if (!SpecLogic.MoveExecution(data, ex, dir)) return;
+            AfterExecutionOrder(ex);
+        }
+
+        void OnSortExecutions(object sender, EventArgs e)
+        {
+            Commit();
+            Execution ex = CurrentExecution();
+            SpecLogic.SortExecutions(data);
+            AfterExecutionOrder(ex);
+        }
+
+        void AfterExecutionOrder(Execution current)
+        {
+            SpecLogic.EnsureAssemblyDrawingRow(data);
+            if (data.Is2106) SpecLogic.Renumber(data);   // в ГОСТ 2.106 нумеруются строки первого исполнения
+            FillExecGrid();
+            foreach (DataGridViewRow r in execGrid.Rows)
+                if (r.Tag == current) { execGrid.CurrentCell = r.Cells["Key"]; break; }
+            FillGrid();
+        }
+
         void OnAddRow(object sender, EventArgs e)
         {
             Commit();

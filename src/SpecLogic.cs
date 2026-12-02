@@ -8,7 +8,9 @@ namespace GroupSpecB
     /// сведение BOM исполнений в одну таблицу, порядок записи и нумерация позиций.</summary>
     public static class SpecLogic
     {
-        static readonly Regex ExecRx = new Regex(@"^(.*\S)\s*-\s*(\d{1,3})$");
+        // номер исполнения: «-01»; с буквенным индексом — «-К», «-К.01» (буква, точка, номер)
+        static readonly Regex ExecRx = new Regex(@"^(.*\S)\s*-\s*(\d{1,3}|\p{Lu}{1,2}(?:\.\d{1,3})?)$");
+        static readonly Regex ExecNumRx = new Regex(@"^(?:(\p{Lu}{1,2})(?:\.(\d{1,3}))?|(\d{1,3}))$");
         static readonly Regex DocCodeRx = new Regex(@"[\s\.]*(СБ|ВО|ТЧ|ГЧ|МЭ|МЧ|УЧ)$");
 
         /// <summary>Обозначение без кода документа (например, «СБ»).</summary>
@@ -17,7 +19,8 @@ namespace GroupSpecB
             return DocCodeRx.Replace((designation ?? "").Trim(), "");
         }
 
-        /// <summary>Разбирает «АБВГ.123456.789-01» на базовое обозначение и номер исполнения. Номер исполнения
+        /// <summary>Разбирает «АБВГ.123456.789-01» на базовое обозначение и номер исполнения («01»); номер
+        /// бывает и с буквенным индексом: «100.32.07.00.00-К.01» → «К.01», «…-К» → «К». Номер исполнения
         /// бывает только у обозначения вида ЕСКД — без пробелов и с точкой в базовой части; в «ГОСТ 7798-70»
         /// или «DIN 6921-8» число после дефиса — не номер исполнения.</summary>
         public static bool SplitExecution(string designation, out string baseDes, out string number)
@@ -62,6 +65,7 @@ namespace GroupSpecB
             string b, n;
             if (SplitExecution(designation, out b, out n) && b == baseDes)
             {
+                if (!char.IsDigit(n[0])) return n;   // «К», «К.01»
                 return n.TrimStart('0') == "" ? "–" : n.PadLeft(2, '0');
             }
             return "–";
@@ -87,13 +91,77 @@ namespace GroupSpecB
 
         public const string AsmDrawingKey = "auto:assembly-drawing";
 
-        /// <summary>Номер исполнения по обозначению: основное (без номера) — 0, «-01» — 1 ...;
-        /// обозначения другого базового — в конце.</summary>
-        public static int ExecutionNumber(Execution e)
+        /// <summary>Порядок исполнений по обозначению: основное (без номера), «-01», «-02» …, затем исполнения
+        /// с буквенным индексом по алфавиту индекса: «-К», «-К.01», «-К.02» … Обозначение без номера
+        /// исполнения считается основным.</summary>
+        public static int CompareExecutions(Execution a, Execution b)
         {
+            string la, lb; int na, nb;
+            ExecutionOrder(a, out la, out na);
+            ExecutionOrder(b, out lb, out nb);
+            int c = string.CompareOrdinal(la, lb);
+            return c != 0 ? c : na.CompareTo(nb);
+        }
+
+        static void ExecutionOrder(Execution e, out string letters, out int number)
+        {
+            letters = ""; number = 0;
             string b, n;
-            if (SplitExecution(e.Designation, out b, out n)) return int.Parse(n);
-            return 0;
+            if (!SplitExecution(e.Designation, out b, out n)) return;
+            Match m = ExecNumRx.Match(n);
+            if (!m.Success) return;
+            if (m.Groups[3].Success) { number = int.Parse(m.Groups[3].Value); return; }
+            letters = m.Groups[1].Value;
+            number = m.Groups[2].Success ? int.Parse(m.Groups[2].Value) : -1;   // «-К» раньше «-К.00»
+        }
+
+        /// <summary>Порядок граф исполнений: по обозначению (CompareExecutions), а если порядок задан в
+        /// редакторе (SpecData.ManualExecOrder) — как в прежнем списке; новые исполнения — после известных,
+        /// по обозначению.</summary>
+        public static void OrderExecutions(List<ExecutionBom> boms, List<Execution> previous, bool manual)
+        {
+            Dictionary<string, int> idx = new Dictionary<string, int>();
+            if (manual) for (int i = 0; i < previous.Count; i++) if (!idx.ContainsKey(previous[i].Key)) idx[previous[i].Key] = i;
+            StableSort(boms, (a, b) =>
+            {
+                int ia, ib;
+                bool ka = idx.TryGetValue(a.Execution.Key, out ia), kb = idx.TryGetValue(b.Execution.Key, out ib);
+                if (ka && kb) return ia.CompareTo(ib);
+                if (ka != kb) return ka ? -1 : 1;
+                return CompareExecutions(a.Execution, b.Execution);
+            });
+        }
+
+        /// <summary>Перемещение исполнения в списке граф (кнопки ▲/▼ на вкладке «Исполнения»). Порядок
+        /// сохраняется в чертеже и при повторном чтении BOM не меняется. Первое исполнение — основное:
+        /// для строк BOM заново определяется, применяются ли они в нём.</summary>
+        public static bool MoveExecution(SpecData data, Execution e, int dir)
+        {
+            int i = data.Executions.IndexOf(e), j = i + dir;
+            if (i < 0 || j < 0 || j >= data.Executions.Count) return false;
+            data.Executions[i] = data.Executions[j];
+            data.Executions[j] = e;
+            data.ManualExecOrder = true;
+            UpdateInMain(data);
+            return true;
+        }
+
+        /// <summary>Порядок исполнений по обозначению (отменяет порядок, заданный вручную).</summary>
+        public static void SortExecutions(SpecData data)
+        {
+            List<Execution> ex = new List<Execution>(data.Executions);
+            StableSort(ex, CompareExecutions);
+            data.Executions = ex;
+            data.ManualExecOrder = false;
+            UpdateInMain(data);
+        }
+
+        static void UpdateInMain(SpecData data)
+        {
+            if (data.Executions.Count == 0) return;
+            string main = data.Executions[0].Key;
+            foreach (SpecRow r in data.Rows)
+                if (r.Source == RowSource.Bom) r.InMain = r.GetQty(main) != "";
         }
 
         /// <summary>Сводит BOM исполнений в данные спецификации, сохраняя ручные правки. Порядок записи и
@@ -102,8 +170,9 @@ namespace GroupSpecB
         public static void Merge(SpecData data, List<ExecutionBom> boms)
         {
             bool fresh = !data.Rows.Exists(r => r.Source == RowSource.Bom);
-            // Графы исполнений — по возрастанию номера исполнения («–» — основное — первым).
-            StableSort(boms, (a, b) => ExecutionNumber(a.Execution).CompareTo(ExecutionNumber(b.Execution)));
+            // Графы исполнений — по возрастанию номера исполнения («–» — основное — первым, исполнения с
+            // буквенным индексом «-К.01» — после цифровых) или в порядке, заданном в редакторе.
+            OrderExecutions(boms, data.Executions, data.ManualExecOrder);
             // Исполнения: сохраняем включение и подписи уже известных исполнений.
             Dictionary<string, Execution> oldEx = new Dictionary<string, Execution>();
             foreach (Execution e in data.Executions) oldEx[e.Key] = e;
