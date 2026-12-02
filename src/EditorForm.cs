@@ -40,6 +40,9 @@ namespace GroupSpecB
         ToolStripComboBox typeBox;
         CheckBox onDrawingBox;          // ГОСТ 2.106: спецификация над основной надписью листа чертежа
         bool loading;
+        TabControl tabs;
+        TabPage execPage;
+        bool gridStale;                 // исполнения изменены на вкладке «Исполнения» — таблица пересчитывается при уходе с неё
 
         static readonly string[] TypeValues = { SpecTypes.Auto, SpecTypes.Gost2106, SpecTypes.Gost2113, SpecTypes.Gost2113Form5 };
         static readonly string[] TypeItems =
@@ -118,9 +121,11 @@ namespace GroupSpecB
             ok.Overflow = ToolStripItemOverflow.Never;   // в узком окне в меню переполнения уходят остальные кнопки
             ts.Items.Add(ok);
 
-            TabControl tabs = new TabControl { Dock = DockStyle.Fill };
+            tabs = new TabControl { Dock = DockStyle.Fill };
             TabPage tpSpec = new TabPage("Спецификация");
             TabPage tpExec = new TabPage("Исполнения");
+            execPage = tpExec;
+            tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedTab != execPage) RefreshStaleGrid(); };
             TabPage tpTitle = new TabPage("Основная надпись");
             TabPage tpSet = new TabPage("Параметры");
             tabs.TabPages.Add(tpSpec); tabs.TabPages.Add(tpExec); tabs.TabPages.Add(tpTitle); tabs.TabPages.Add(tpSet);
@@ -172,6 +177,10 @@ namespace GroupSpecB
             ToolStrip tsEx = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden };
             tsEx.Items.Add(Btn("Добавить исполнение (3D-модель)…", "Добавить сборку исполнения (.iam)", OnAddExecution));
             tsEx.Items.Add(Btn("Удалить добавленное исполнение", "Убрать исполнение, добавленное вручную", OnRemoveExecution));
+            tsEx.Items.Add(new ToolStripSeparator());
+            tsEx.Items.Add(Btn("▲ Выше", "Переместить исполнение левее в графах «Кол. на исполн.» (первое — основное исполнение). Порядок сохраняется в чертеже", (s, e) => MoveExecution(-1)));
+            tsEx.Items.Add(Btn("▼ Ниже", "Переместить исполнение правее в графах «Кол. на исполн.». Порядок сохраняется в чертеже", (s, e) => MoveExecution(1)));
+            tsEx.Items.Add(Btn("По обозначению", "Порядок граф по обозначению: основное, -01, -02 …, затем с буквенным индексом -К, -К.01 …", OnSortExecutions));
             tpExec.Controls.Add(execGrid);
             tpExec.Controls.Add(tsEx);
             Panel baseBar = new Panel { Dock = DockStyle.Bottom, Height = 34 };
@@ -185,7 +194,7 @@ namespace GroupSpecB
                 foreach (Execution ex in data.Executions) ex.Label = SpecLogic.LabelFor(ex.Designation, b);
                 SpecLogic.EnsureAssemblyDrawingRow(data);
                 FillExecGrid();
-                FillGrid();
+                gridStale = true;
             };
             baseBar.Controls.Add(baseLbl);
             baseBar.Controls.Add(baseTb);
@@ -320,6 +329,7 @@ namespace GroupSpecB
 
         void FillGrid()
         {
+            gridStale = false;
             loading = true;
             int firstRow = grid.FirstDisplayedScrollingRowIndex;
             BuildColumns();
@@ -535,7 +545,7 @@ namespace GroupSpecB
             if (col == "On") ex.Enabled = v is bool && (bool)v;
             else if (col == "Label") ex.Label = v == null ? "" : v.ToString();
             else return;
-            FillGrid();
+            gridStale = true;   // таблица спецификации — при уходе с вкладки «Исполнения»
         }
 
         void Commit()
@@ -663,6 +673,52 @@ namespace GroupSpecB
             }
             OnRefresh(sender, e);
         }
+        Execution CurrentExecution()
+        {
+            if (execGrid.CurrentRow != null) return execGrid.CurrentRow.Tag as Execution;
+            foreach (DataGridViewCell c in execGrid.SelectedCells) return execGrid.Rows[c.RowIndex].Tag as Execution;
+            return null;
+        }
+
+        void MoveExecution(int dir)
+        {
+            Commit();
+            Execution ex = CurrentExecution();
+            if (ex == null) { SetStatus("Выделите исполнение."); return; }
+            if (!SpecLogic.MoveExecution(data, ex, dir)) return;
+            AfterExecutionOrder(ex);
+        }
+
+        void OnSortExecutions(object sender, EventArgs e)
+        {
+            Commit();
+            Execution ex = CurrentExecution();
+            SpecLogic.SortExecutions(data);
+            AfterExecutionOrder(ex);
+        }
+
+        void AfterExecutionOrder(Execution current)
+        {
+            SpecLogic.EnsureAssemblyDrawingRow(data);
+            if (data.Is2106) SpecLogic.Renumber(data);   // в ГОСТ 2.106 нумеруются строки первого исполнения
+            FillExecGrid();
+            foreach (DataGridViewRow r in execGrid.Rows)
+                if (r.Tag == current) { execGrid.CurrentCell = r.Cells["Key"]; break; }
+            // таблица спецификации (графы количества, листы) пересчитывается при уходе с вкладки «Исполнения»:
+            // после каждого нажатия ▲/▼ это заметно долго
+            gridStale = true;
+            SetStatus("Порядок исполнений изменён. Таблица спецификации обновится при переходе на другую вкладку.");
+        }
+
+        void RefreshStaleGrid()
+        {
+            if (!gridStale) return;
+            Commit();
+            gridStale = false;
+            Cursor = Cursors.WaitCursor;
+            try { FillGrid(); } finally { Cursor = Cursors.Default; }
+        }
+
         void OnAddRow(object sender, EventArgs e)
         {
             Commit();

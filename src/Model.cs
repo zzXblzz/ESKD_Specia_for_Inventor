@@ -79,7 +79,7 @@ namespace GroupSpecB
     {
         public string Key;          // уникальный ключ: имя члена iAssembly / состояния модели / полное имя файла
         public string Designation;  // обозначение исполнения (Part Number)
-        public string Label;        // подзаголовок графы: "–", "01", "02" ...
+        public string Label;        // подзаголовок графы: "–", "01", "02" ..., с буквенным индексом — "К", "К.01" ...
         public bool Enabled = true;
         public string Kind = "";    // Row (строка iAssembly), State (состояние модели), File (отдельная модель)
         public string Path = "";    // файл фабрики / модели исполнения (для File — полное имя документа)
@@ -329,6 +329,7 @@ namespace GroupSpecB
         public string SourcePath = "";
         public string SourceKind = "";   // iAssembly / ModelStates / Single
         public bool ManualOrder;         // порядок строк задан пользователем — при обновлении не пересортировывать
+        public bool ManualExecOrder;     // порядок граф исполнений задан пользователем (▲/▼ на вкладке «Исполнения»)
         public string DrawingFormat = "";  // формат первого листа сборочного чертежа (при запуске из чертежа)
         public string BaseDesignation = "";  // базовое обозначение исполнений, заданное вручную (пусто — автоматически)
         public string InvNo = "", FirstUse = "", RefNo = "";   // дополнительные графы: Инв. № подл., Перв. примен., Справ. №
