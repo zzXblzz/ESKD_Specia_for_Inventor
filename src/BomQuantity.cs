@@ -74,7 +74,8 @@ namespace GroupSpecB
             List<Edit> res = new List<Edit>();
             foreach (SpecRow r in data.Rows)
             {
-                if (r.Source != RowSource.Bom || r.Hidden || string.IsNullOrEmpty(r.Key)) continue;
+                // X и пустая ячейка документа задают применяемость только в спецификации.
+                if (r.Source != RowSource.Bom || r.IsDocument || r.Hidden || string.IsNullOrEmpty(r.Key)) continue;
                 foreach (Execution ex in data.EnabledExecutions())
                 {
                     if (!r.IsEdited("Qty:" + ex.Key)) continue;

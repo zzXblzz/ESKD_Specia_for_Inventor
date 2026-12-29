@@ -158,7 +158,7 @@ namespace GroupSpecB
                 if (i == 0)
                 {
                     l.Format = Sections.HasFormat(r.Section) || r.IsEdited("Format") ? r.Format : "";
-                    l.Zone = r.Zone; l.Pos = r.Pos;
+                    l.Zone = r.Zone; l.Pos = r.IsDocument ? "" : r.Pos;
                 }
                 l.Designation = i < des.Count ? des[i] : "";
                 if (i < name.Count) { l.Name = name[i].Name; l.Frac = name[i].Frac; l.FracUp = name[i].FracUp; }
@@ -167,8 +167,7 @@ namespace GroupSpecB
                 {
                     // количество — в первой строке записи, в одной строке с номером позиции;
                     // у документов в спецификации по ГОСТ 2.106 графа «Кол.» не заполняется
-                    if (!(gost2106 && r.Section == Sections.Documentation))
-                        for (int k = 0; k < execs.Count && k < 10; k++) l.Qty[k] = r.GetQty(execs[k].Key);
+                    for (int k = 0; k < execs.Count && k < 10; k++) l.Qty[k] = r.SpecQty(execs[k].Key, gost2106);
                 }
                 res.Add(l);
             }
@@ -215,8 +214,11 @@ namespace GroupSpecB
                     if (data.OnDrawing && section == Sections.Documentation) continue;
                     // строка без количества ни в одном исполнении (документ, свободная запись) — на листах
                     // первого десятка, иначе при больше чем 10 исполнениях она пропала бы со всех листов
+                    // Документ из BOM выводим только в группах, к которым он относится,
+                    // даже если все его исполнения отключены или отметки сняты вручную.
                     List<SpecRow> rows = data.Rows.FindAll(r => r.Section == section && !r.Hidden &&
-                        (gost2106 ? data.InSpec2106(r)
+                        (r.IsDocument && r.Source == RowSource.Bom ? RowUsedIn(r, execs)
+                                  : gost2106 ? data.InSpec2106(r)
                                   : decades.Count == 1 || RowUsedIn(r, execs) || d == 0 && !RowUsedIn(r, all)));
                     if (rows.Count == 0) continue;
                     bool firstInSection = true;

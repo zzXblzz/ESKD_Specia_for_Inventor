@@ -138,6 +138,25 @@ namespace GroupSpecB
         public List<QtyEntry> Qty = new List<QtyEntry>();
         public List<string> Edited = new List<string>(); // поля, исправленные вручную
 
+        [XmlIgnore] public bool IsDocument { get { return Section == Sections.Documentation; } }
+
+        public void SetSection(string section)
+        {
+            if (IsDocument && section != Sections.Documentation)
+            {
+                // Ручные отметки применяемости не являются правками количества в модели.
+                Edited.RemoveAll(f => f.StartsWith("Qty:"));
+                foreach (QtyEntry q in Qty)
+                    if (q.Value == "X" || q.Value == "Х") q.Value = "1";
+            }
+            Section = section;
+            if (IsDocument)
+            {
+                Pos = "";
+                Edited.Remove("Pos");
+            }
+        }
+
         public List<string> AllKeys()
         {
             List<string> r = new List<string>();
@@ -148,8 +167,28 @@ namespace GroupSpecB
 
         public string GetQty(string exec)
         {
-            foreach (QtyEntry q in Qty) if (q.Exec == exec) return q.Value ?? "";
+            foreach (QtyEntry q in Qty)
+            {
+                if (q.Exec != exec) continue;
+                if (!IsDocument) return q.Value ?? "";
+                // Внутри сохраняем исходное количество BOM на случай смены раздела.
+                // Для документов важна только применяемость (в т. ч. в старых чертежах).
+                return DocumentMark(q.Value);
+            }
             return "";
+        }
+
+        public static string DocumentMark(string value)
+        {
+            double n;
+            if (string.IsNullOrWhiteSpace(value) || value.Trim() == "-" ||
+                SpecLogic.TryParseQty(value, out n) && n <= 0) return "";
+            return "X";
+        }
+
+        public string SpecQty(string exec, bool gost2106)
+        {
+            return gost2106 && IsDocument ? "" : GetQty(exec);
         }
 
         public void SetQty(string exec, string value)
@@ -328,6 +367,7 @@ namespace GroupSpecB
         public string SpecType;
         public string SourcePath = "";
         public string SourceKind = "";   // iAssembly / ModelStates / Single
+        [XmlIgnore] public DrawingPositions DrawingPositions;  // только для редактора, заново читаются из выносок
         public bool ManualOrder;         // порядок строк задан пользователем — при обновлении не пересортировывать
         public bool ManualExecOrder;     // порядок граф исполнений задан пользователем (▲/▼ на вкладке «Исполнения»)
         public string DrawingFormat = "";  // формат первого листа сборочного чертежа (при запуске из чертежа)
@@ -407,6 +447,7 @@ namespace GroupSpecB
             if (!Is2106) return true;
             List<Execution> q = QtyExecutions();
             if (q.Count > 0 && r.GetQty(q[0].Key) != "") return true;
+            if (r.IsDocument && r.Source == RowSource.Bom) return false;
             foreach (Execution e in EnabledExecutions()) if (r.GetQty(e.Key) != "") return false;
             return true;
         }

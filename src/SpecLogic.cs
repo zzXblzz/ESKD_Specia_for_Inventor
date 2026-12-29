@@ -11,12 +11,46 @@ namespace GroupSpecB
         // номер исполнения: «-01»; с буквенным индексом — «-К», «-К.01» (буква, точка, номер)
         static readonly Regex ExecRx = new Regex(@"^(.*\S)\s*-\s*(\d{1,3}|\p{Lu}{1,2}(?:\.\d{1,3})?)$");
         static readonly Regex ExecNumRx = new Regex(@"^(?:(\p{Lu}{1,2})(?:\.(\d{1,3}))?|(\d{1,3}))$");
-        static readonly Regex DocCodeRx = new Regex(@"[\s\.]*(СБ|ВО|ТЧ|ГЧ|МЭ|МЧ|УЧ)$");
+        // ГОСТ Р 2.102, табл. 1. Место схем (ГОСТ 2.701) между УЧ и ЭСК.
+        // Собственная спецификация и рабочие чертежи деталей сюда не входят (2.106, п. 4.2.4).
+        static readonly string[] DocCodes = {
+            "ЭМД", "ЭСБ", "ЭМ", "СБ", "ВО", "ТЧ", "ГЧ", "МЭ", "МЧ", "УЧ",
+            @"[ПТ]?[ЭГПХКВЛРЕС][0-7]", "ЭСК", "ВС", "ВД", "ВП", "ВИ", "ДП", "ПТ",
+            "ЭП", "ТП", "ПЗ", "ВЭД", "ВДЭ", "ТУ", "ПМ", "ТБ", "РР", "И", "Д", "ЛУ", "УЛ"
+        };
+        // Отдельный код или суффикс обозначения. Не захватываем окончания слов, ссылки
+        // «... по ТУ» и буквенные исполнения «-Д», «-К.01».
+        static readonly Regex DocCodeRx = new Regex(
+            @"^(?!.*-[А-ЯЁ]{1,2}$)(?:(?<base>[^\s$]*\d(?:-[А-ЯЁ]{1,2})?)[\s.$]*|(?<base>[^\s$]+?)[\s.$]+)?(?<code>" +
+            string.Join("|", DocCodes) + @")$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        static readonly Regex DocNameRx = new Regex(
+            @"^(?:(?:сборочный|габаритный|теоретический|монтажный|электромонтажный|упаковочный) черт[её]ж|" +
+            @"черт[её]ж общего вида|технические условия|пояснительная записка|программа и методика испытаний|" +
+            @"схема электрическая (?:структурная|функциональная|принципиальная|соединений|подключения|общая|расположения))$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         /// <summary>Обозначение без кода документа (например, «СБ»).</summary>
         public static string StripDocCode(string designation)
         {
-            return DocCodeRx.Replace((designation ?? "").Trim(), "");
+            string d = (designation ?? "").Trim();
+            Match m = DocCodeRx.Match(d);
+            return m.Groups["base"].Success ? m.Groups["base"].Value : d;
+        }
+
+        /// <summary>Старые версии записывали в spec_section «Детали» даже для моделей документов.
+        /// Явный перенос в редакторе имеет приоритет над автоматическим распознаванием.</summary>
+        public static string AutoSection(string section, string designation, string name)
+        {
+            if (section != Sections.Parts && section != Sections.Other && !string.IsNullOrEmpty(section)) return section;
+            string d = (designation ?? "").Trim();
+            if (DocCodeRx.IsMatch(d)) return Sections.Documentation;
+            string n = Norm(name);
+            if (DocNameRx.IsMatch(n)) return Sections.Documentation;
+            // Например, Part Number = «Деталь1», Description = «ГЧ».
+            Match m = DocCodeRx.Match(n);
+            if (m.Success && n.Length >= 2 && (d == "" || !m.Groups["base"].Success)) return Sections.Documentation;
+            return section;
         }
 
         /// <summary>Разбирает «АБВГ.123456.789-01» на базовое обозначение и номер исполнения («01»); номер
@@ -227,10 +261,10 @@ namespace GroupSpecB
                         row.MergedKeys.Clear();
                         row.InMain = false;
                         row.BomItem = it.ItemNumber;
-                        if (!row.IsEdited("Section")) row.Section = it.Section;
-                        if (!row.IsEdited("Format")) row.Format = Sections.HasFormat(row.Section) ? it.Format : "";
                         if (!row.IsEdited("Designation")) row.Designation = it.Designation;
                         if (!row.IsEdited("Name")) row.Name = it.Name;
+                        row.SetSection(row.IsEdited("Section") ? row.Section : AutoSection(it.Section, row.Designation, row.Name));
+                        if (!row.IsEdited("Format")) row.Format = Sections.HasFormat(row.Section) ? it.Format : "";
                         if (!row.IsEdited("Note")) row.Note = it.Unit != "" && it.Note == "" ? it.Unit : it.Note;
                         row.Unit = it.Unit;
                         row.Material = it.Material ?? "";
@@ -340,7 +374,17 @@ namespace GroupSpecB
         public static void EnsureAssemblyDrawingRow(SpecData data)
         {
             SpecRow asmRow = data.Rows.Find(r => r.Key == AsmDrawingKey);
-            if (!data.Settings.AddAssemblyDrawing)
+            string spec = !string.IsNullOrEmpty(data.Settings.SpecDesignation)
+                ? StripDocCode(data.Settings.SpecDesignation) : SpecifiedDesignation(data);
+            // Если сам сборочный чертёж уже есть в BOM, его применяемость задают исполнения.
+            bool fromBom = (asmRow == null || !asmRow.IsEdited("Designation")) && data.Rows.Exists(r =>
+            {
+                if (r.Source != RowSource.Bom || !r.IsDocument) return false;
+                Match m = DocCodeRx.Match((r.Designation ?? "").Trim());
+                return string.Equals(m.Groups["code"].Value, "СБ", StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(m.Groups["base"].Value, spec, StringComparison.OrdinalIgnoreCase);
+            });
+            if (!data.Settings.AddAssemblyDrawing || fromBom)
             {
                 if (asmRow != null) data.Rows.Remove(asmRow);
                 return;
@@ -353,8 +397,6 @@ namespace GroupSpecB
                 asmRow.Section = Sections.Documentation;
                 data.Rows.Insert(0, asmRow);
             }
-            string spec = !string.IsNullOrEmpty(data.Settings.SpecDesignation)
-                ? StripDocCode(data.Settings.SpecDesignation) : SpecifiedDesignation(data);
             if (!asmRow.IsEdited("Designation")) asmRow.Designation = spec + "СБ";
             if (!asmRow.IsEdited("Name")) asmRow.Name = "Сборочный чертеж";
             if (!asmRow.IsEdited("Format"))
@@ -439,7 +481,7 @@ namespace GroupSpecB
             if (section == Sections.Documentation)
             {
                 List<SpecRow> docs = new List<SpecRow>(rows);
-                StableSort(docs, (a, b) => NaturalCompare(a.Designation, b.Designation));
+                StableSort(docs, CompareDocuments);
                 SpecRow asm = docs.Find(r => r.Key == AsmDrawingKey);
                 if (asm != null) { docs.Remove(asm); docs.Insert(0, asm); }
                 return docs;
@@ -472,6 +514,24 @@ namespace GroupSpecB
             List<SpecRow> res = new List<SpecRow>();
             foreach (Group g in groups) res.AddRange(g.Rows);
             return res;
+        }
+
+        static int CompareDocuments(SpecRow a, SpecRow b)
+        {
+            Match ma = DocCodeRx.Match((a.Designation ?? "").Trim());
+            Match mb = DocCodeRx.Match((b.Designation ?? "").Trim());
+            int c = NaturalCompare(ma.Success ? ma.Groups["base"].Value : a.Designation,
+                                   mb.Success ? mb.Groups["base"].Value : b.Designation);
+            if (c != 0) return c;
+            c = DocumentOrder(ma).CompareTo(DocumentOrder(mb));
+            return c != 0 ? c : NaturalCompare(a.Designation, b.Designation);
+        }
+
+        static int DocumentOrder(Match m)
+        {
+            if (!m.Success) return DocCodes.Length;
+            int i = Array.IndexOf(DocCodes, m.Groups["code"].Value.ToUpperInvariant());
+            return i < 0 ? Array.IndexOf(DocCodes, "УЧ") + 1 : i;
         }
 
         static bool HasQty(SpecRow r, string exec)

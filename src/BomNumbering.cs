@@ -44,16 +44,10 @@ namespace GroupSpecB
         // старый номер → новый за время Renumber (метод вызывается из одного потока — команды Inventor)
         static Dictionary<string, string> map;
         static Dictionary<string, List<string>> mapConflicts;
-        static bool record = true;
 
         static string RenumberAll(Application app, SpecData data, Action<string> progress)
         {
-            Dictionary<string, string> posByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (SpecRow r in data.Rows)
-            {
-                if (r.Hidden || r.Source == RowSource.Manual || string.IsNullOrEmpty(r.Pos) || string.IsNullOrEmpty(r.Key)) continue;
-                foreach (string k in r.AllKeys()) posByKey[k] = r.Pos;   // слитые файлы получают одну позицию
-            }
+            BomPositions positions = new BomPositions(data);
             List<string> notes = new List<string>();
             List<Target> targets = CollectTargets(app, data, notes);
             int changedRows = 0, docs = 0, unchanged = 0;
@@ -63,7 +57,7 @@ namespace GroupSpecB
                 try
                 {
                     bool changed;
-                    int n = RenumberTarget(app, t, posByKey, notes, out changed);
+                    int n = RenumberTarget(app, t, positions, notes, out changed);
                     changedRows += n;
                     if (changed) docs++; else unchanged++;
                 }
@@ -137,7 +131,7 @@ namespace GroupSpecB
             return order;
         }
 
-        static int RenumberTarget(Application app, Target t, Dictionary<string, string> posByKey, List<string> notes, out bool changed)
+        static int RenumberTarget(Application app, Target t, BomPositions positions, List<string> notes, out bool changed)
         {
             changed = false;
             bool opened;
@@ -164,6 +158,7 @@ namespace GroupSpecB
                     activeState = ms.ActiveModelState;
                     try { oldScope = ms.MemberEditScope; ms.MemberEditScope = MemberEditScopeEnum.kEditAllMembers; scopeSet = true; } catch { }
                 }
+                List<KeyValuePair<string, string>> changes = new List<KeyValuePair<string, string>>();
                 Transaction tr = app.TransactionManager.StartTransaction((_Document)asm, "Позиции по групповой спецификации");
                 try
                 {
@@ -181,22 +176,20 @@ namespace GroupSpecB
                             asm.Update();
                             bool c;
                             // номера общие для всех состояний: после первого в BOM уже новые, старые — только в первом
-                            record = s == t.States[0];
-                            try { numbered = Math.Max(numbered, NumberView(bom, posByKey, notes, System.IO.Path.GetFileName(t.Path) + " <" + s + ">", out c)); }
-                            finally { record = true; }
+                            numbered = Math.Max(numbered, NumberView(bom, positions, s == t.States[0] ? changes : null, out c));
                             changed |= c;
                         }
                     }
                     else if (cd.IsiAssemblyFactory && t.MemberRows.Count > 0)
                     {
                         bool c;
-                        numbered = NumberFactory(asm, t.MemberRows, posByKey, notes, System.IO.Path.GetFileName(t.Path), out c);
+                        numbered = NumberFactory(asm, t.MemberRows, positions, changes, out c);
                         changed |= c;
                     }
                     else
                     {
                         bool c;
-                        numbered = NumberView(bom, posByKey, notes, System.IO.Path.GetFileName(t.Path), out c);
+                        numbered = NumberView(bom, positions, changes, out c);
                         changed |= c;
                     }
                     tr.End();
@@ -209,6 +202,8 @@ namespace GroupSpecB
                     if (scopeSet) try { ms.MemberEditScope = oldScope; } catch { }
                 }
 
+                // Ссылки на чертеже меняем только по завершённой транзакции.
+                foreach (var pair in changes) Remember(pair.Key, pair.Value);
                 if (!changed)
                 {
                     // номера уже совпадают со спецификацией: не сохраняем сборку и не пересоздаём члены iAssembly
@@ -246,12 +241,40 @@ namespace GroupSpecB
         /// остальным — следующие свободные номера после наибольшего. Сначала номера рассчитываются; если они
         /// уже стоят (и заблокированы), BOM не меняется (changed = false). Иначе запись в два прохода, чтобы
         /// не было конфликтов номеров при перестановке.</summary>
-        static int NumberView(BOM bom, Dictionary<string, string> posByKey, List<string> notes, string where, out bool changed)
+        static int NumberView(BOM bom, BomPositions positions, List<KeyValuePair<string, string>> changes, out bool changed)
         {
-            List<BOMRow> rows = StructuredRows(bom);
+            BOMView view = StructuredView(bom);
+            List<BOMRow> rows = StructuredRows(view);
             string[] desired = new string[rows.Count];
-            Collect(rows, desired, false, posByKey, notes, where);
-            return Apply(rows, desired, notes, where, out changed);
+            HashSet<int> missing = new HashSet<int>();
+            Collect(rows, desired, false, positions, missing);
+            return Apply(view, rows, desired, positions, missing, changes, out changed);
+        }
+
+        // Если все исполнения включены и все номера уже стоят и закреплены, не
+        // переключаем активный член. Переключение само помечает виды для пересчёта.
+        // Освобождаем обёртки вида и строк перед обычным обходом при несовпадении.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static bool CheckFactory(BOM bom, BomPositions positions, List<KeyValuePair<string, string>> changes, out int count)
+        {
+            count = 0;
+            try
+            {
+                BOMView view = StructuredView(bom);
+                List<BOMRow> rows = StructuredRows(view);
+                string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
+                string[] matched;
+                if (!positions.FactoryMatches(ExportRows(view), original, out matched)) return false;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (matched[i] == null) continue;
+                    if (!rows[i].ItemNumberLocked) return false;
+                    count++;
+                }
+                foreach (string number in original) changes.Add(new KeyValuePair<string, string>(number, number));
+                return true;
+            }
+            catch (Exception ex) { Log.Write("Сверка BOM фабрики, переход к обходу исполнений", ex); return false; }
         }
 
         /// <summary>Фабрика iAssembly: в её BOM есть строки для компонентов всех членов (замена по таблице,
@@ -259,55 +282,68 @@ namespace GroupSpecB
         /// членов показывают компонент активного члена с количеством 0. Поэтому номера собираются по очереди
         /// для каждого члена: он делается активным, и номер из спецификации получают строки с ненулевым
         /// количеством. Затем активный член восстанавливается.</summary>
-        static int NumberFactory(AssemblyDocument asm, List<string> members, Dictionary<string, string> posByKey,
-                                 List<string> notes, string where, out bool changed)
+        static int NumberFactory(AssemblyDocument asm, List<string> members, BomPositions positions,
+                                 List<KeyValuePair<string, string>> changes, out bool changed)
         {
             AssemblyComponentDefinition cd = asm.ComponentDefinition;
             iAssemblyFactory f = cd.iAssemblyFactory;
+            Dictionary<string, iAssemblyTableRow> table = new Dictionary<string, iAssemblyTableRow>();
+            foreach (iAssemblyTableRow row in f.TableRows) table[row.MemberName] = row;
+            int count;
+            if (members.Count > 1 && new HashSet<string>(members).SetEquals(table.Keys) &&
+                CheckFactory(cd.BOM, positions, changes, out count))
+            {
+                changed = false;
+                return count;
+            }
             iAssemblyTableRow def = f.DefaultRow;
             iAssemblyTableRow active = def;
             string[] desired = null;
+            HashSet<int> missing = new HashSet<int>();
             try
             {
                 foreach (string m in members)
                 {
-                    iAssemblyTableRow row = null;
-                    for (int i = 1; i <= f.TableRows.Count; i++) if (f.TableRows[i].MemberName == m) row = f.TableRows[i];
-                    if (row == null) continue;
+                    iAssemblyTableRow row;
+                    if (!table.TryGetValue(m, out row)) continue;
                     if (row.MemberName != active.MemberName)
                     {
                         // иначе Inventor не пересчитает количества строк BOM (см. ReleaseBomReferences)
                         BomCollector.ReleaseBomReferences();
                         f.DefaultRow = row; active = row; asm.Update();
                     }
-                    CollectFrom(cd.BOM, ref desired, posByKey, notes, where + " <" + m + ">");
+                    CollectFrom(cd.BOM, ref desired, positions, missing, m);
                 }
             }
             finally
             {
                 if (active.MemberName != def.MemberName) { BomCollector.ReleaseBomReferences(); f.DefaultRow = def; asm.Update(); }
             }
-            List<BOMRow> rows = StructuredRows(cd.BOM);
-            if (desired == null) desired = new string[rows.Count];
-            return Apply(rows, desired, notes, where, out changed);
+            BOMView view = StructuredView(cd.BOM);
+            List<BOMRow> rows = StructuredRows(view);
+            if (desired == null || desired.Length != rows.Count) throw new Exception("не удалось сверить состав BOM фабрики");
+            return Apply(view, rows, desired, positions, missing, changes, out changed);
         }
 
         /// <summary>Номера для строк BOM текущего члена фабрики. Обёртки строк живут только внутри метода,
         /// чтобы их можно было освободить перед сменой члена.</summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static void CollectFrom(BOM bom, ref string[] desired, Dictionary<string, string> posByKey, List<string> notes, string where)
+        static void CollectFrom(BOM bom, ref string[] desired, BomPositions positions, HashSet<int> missing, string where)
         {
-            List<BOMRow> rows = StructuredRows(bom);
+            List<BOMRow> rows = StructuredRows(StructuredView(bom));
             if (desired == null) desired = new string[rows.Count];
             else if (desired.Length != rows.Count) throw new Exception("состав BOM фабрики меняется при смене члена (" + where + ")");
-            Collect(rows, desired, true, posByKey, notes, where);
+            Collect(rows, desired, true, positions, missing);
         }
 
-        static List<BOMRow> StructuredRows(BOM bom)
+        static BOMView StructuredView(BOM bom)
         {
-            BOMView view = null;
-            foreach (BOMView v in bom.BOMViews) if (v.ViewType == BOMViewTypeEnum.kStructuredBOMViewType) view = v;
-            if (view == null) throw new Exception("нет структурированного вида BOM");
+            foreach (BOMView v in bom.BOMViews) if (v.ViewType == BOMViewTypeEnum.kStructuredBOMViewType) return v;
+            throw new Exception("нет структурированного вида BOM");
+        }
+
+        static List<BOMRow> StructuredRows(BOMView view)
+        {
             List<BOMRow> rows = new List<BOMRow>();
             foreach (BOMRow r in view.BOMRows) rows.Add(r);
             return rows;
@@ -317,43 +353,49 @@ namespace GroupSpecB
         /// с ненулевым количеством). Несколько строк BOM, слитых в одну позицию спецификации (тот же
         /// компонент в разных строках, одинаковое наименование без обозначения), получают один номер —
         /// Inventor допускает повторяющиеся номера позиций.</summary>
-        static void Collect(List<BOMRow> rows, string[] desired, bool activeOnly, Dictionary<string, string> posByKey,
-                            List<string> notes, string where)
+        static void Collect(List<BOMRow> rows, string[] desired, bool activeOnly, BomPositions positions, HashSet<int> missing)
         {
             for (int i = 0; i < rows.Count; i++)
             {
                 if (desired[i] != null) continue;
                 if (activeOnly) { try { if (rows[i].ItemQuantity == 0) continue; } catch { } }
                 string key = BomCollector.RowKey(rows[i]);
-                string pos = null;
-                if (key != null) posByKey.TryGetValue(key, out pos);
-                desired[i] = pos;
+                if (positions.TryByFile(key, out desired[i])) missing.Remove(i);
+                else if (rows[i].Merged || rows[i].Promoted || rows[i].RolledUp) missing.Add(i);
             }
         }
 
-        static int Apply(List<BOMRow> rows, string[] desired, List<string> notes, string where, out bool changed)
+        // У объединённых строк, поднятых через фантомные сборки, ComponentDefinitions[1]
+        // может возвращать E_FAIL. Сам Inventor при этом выводит обозначение в таблице BOM.
+        // Выгружаем вид один раз после восстановления исходного члена, до изменения номеров.
+        static string[] ExportRows(BOMView view)
+        {
+            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GroupSpecB-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                view.Export(path, FileFormatEnum.kUnicodeTextFileTabDelimitedFormat);
+                return System.IO.File.ReadAllLines(path, System.Text.Encoding.Unicode);
+            }
+            finally
+            {
+                try { System.IO.File.Delete(path); } catch (Exception ex) { Log.Write("Временная выгрузка BOM", ex); }
+            }
+        }
+
+        static int Apply(BOMView view, List<BOMRow> rows, string[] desired, BomPositions positions, HashSet<int> missing,
+                         List<KeyValuePair<string, string>> changes, out bool changed)
         {
             changed = false;
-            int max = 0;
-            foreach (string pos in desired)
-            {
-                int p;
-                if (pos != null && int.TryParse(pos, out p)) max = Math.Max(max, p);
-            }
-            // окончательные номера: из спецификации, остальным — следующие свободные
-            List<string> plan = new List<string>();
-            int next = max, count = 0;
+            string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
+            if (missing.Count > 0) positions.ResolveExport(ExportRows(view), original, missing, desired);
+            string[] plan = BomPositions.Plan(original, desired);
+            int count = 0;
             for (int i = 0; i < rows.Count; i++)
             {
-                if (desired[i] != null) { plan.Add(desired[i]); count++; }
-                else { next++; plan.Add(next.ToString()); }
-            }
-            for (int i = 0; i < rows.Count; i++)
-            {
-                string old = rows[i].ItemNumber;
-                Remember(old, plan[i]);
+                if (desired[i] != null) count++;
+                if (changes != null) changes.Add(new KeyValuePair<string, string>(original[i], plan[i]));
                 if (changed) continue;
-                if (old != plan[i]) changed = true;
+                if (original[i] != plan[i]) changed = true;
                 else if (desired[i] != null) { try { if (!rows[i].ItemNumberLocked) changed = true; } catch { } }
             }
             if (!changed) return count;
@@ -361,29 +403,26 @@ namespace GroupSpecB
             // проход 1: снять блокировку и развести номера во временный диапазон
             for (int i = 0; i < rows.Count; i++)
             {
+                if (original[i] == plan[i]) continue;
                 try { if (rows[i].ItemNumberLocked) rows[i].ItemNumberLocked = false; } catch { }
                 rows[i].ItemNumber = "~" + (i + 1);
             }
             // проход 2: окончательные номера
             for (int i = 0; i < rows.Count; i++)
             {
-                try
-                {
-                    rows[i].ItemNumber = plan[i];
-                    if (desired[i] != null) try { rows[i].ItemNumberLocked = true; } catch { }
-                }
-                catch (Exception ex)
-                {
-                    notes.Add(where + ": строке BOM не назначен номер " + plan[i] + " (" + ex.Message + ")");
-                    Log.Write(where + ": номер " + plan[i], ex);
-                }
+                if (original[i] != plan[i]) rows[i].ItemNumber = plan[i];
+                if (desired[i] != null && !rows[i].ItemNumberLocked) rows[i].ItemNumberLocked = true;
             }
+            // При отказе Inventor откатываем всю транзакцию, включая временные номера.
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].ItemNumber != plan[i] || (desired[i] != null && !rows[i].ItemNumberLocked))
+                    throw new InvalidOperationException("не удалось закрепить номер " + plan[i] + " в строке BOM " + (i + 1));
             return count;
         }
 
         static void Remember(string old, string now)
         {
-            if (map == null || !record || string.IsNullOrEmpty(old) || string.IsNullOrEmpty(now)) return;
+            if (map == null || string.IsNullOrEmpty(old) || string.IsNullOrEmpty(now)) return;
             string was;
             if (!map.TryGetValue(old, out was)) { map[old] = now; return; }
             if (was == now) return;

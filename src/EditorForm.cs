@@ -95,7 +95,7 @@ namespace GroupSpecB
             ts.Items.Add(new ToolStripSeparator());
             ts.Items.Add(Btn("Загрузить из BOM", "Заново загрузить все данные из 3D-моделей исполнений: ручные правки строк BOM отменяются, порядок и позиции — по ГОСТ (строки, добавленные вручную, остаются)", OnReload));
             ToolStripButton saveBtn = Btn("Сохранить изменения", "Записать исправленные раздел, формат, обозначение, наименование, примечание и количество в 3D-модели, " +
-                "затем перечитать BOM: строки с одинаковым обозначением (наименованием) сливаются, количества пересчитываются", OnSave);
+                "перечитать BOM и заново сверить позиции с выносками на чертеже", OnSave);
             saveBtn.Enabled = save != null;
             ts.Items.Add(saveBtn);
             ts.Items.Add(new ToolStripSeparator());
@@ -155,15 +155,23 @@ namespace GroupSpecB
                 TextBox tb = e.Control as TextBox;
                 if (tb != null) { tb.Multiline = true; tb.AcceptsReturn = false; }
             };
-            showHidden = new CheckBox { Text = "Показывать строки, исключённые из спецификации", Dock = DockStyle.Bottom, Checked = true, Height = 24 };
+            showHidden = new CheckBox { Text = "Показывать строки, исключённые из спецификации", AutoSize = true, Checked = true };
             showHidden.CheckedChanged += (s, e) => FillGrid();
+            FlowLayoutPanel legend = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
+            legend.Controls.Add(showHidden);
+            legend.Controls.Add(new Label { Text = "Поз.", AutoSize = true, Margin = new Padding(18, 5, 2, 0) });
+            foreach (PositionStatus state in new[] { PositionStatus.Found, PositionStatus.Missing, PositionStatus.Mismatch })
+                legend.Controls.Add(new Label { AutoSize = true, BackColor = PositionColor(state), ForeColor = Color.Black,
+                    Padding = new Padding(6, 2, 6, 2), Margin = new Padding(2, 3, 2, 3),
+                    Text = state == PositionStatus.Found ? "Есть на чертеже" :
+                        state == PositionStatus.Missing ? "Нет выноски" : "Номер не совпадает" });
             Label hint = new Label { Dock = DockStyle.Bottom, Height = 82, ForeColor = Color.DimGray,
                 Text = "Белые строки — из BOM исполнений, жёлтые — добавленные вручную. Жирным — исправлено вручную (после записи в 3D-модель выделение снимается; «Загрузить из BOM» отменяет правки).\r\n" +
-                       "«Документация» — X в графах исполнений. Знак $ в тексте — конец строки (не влезающая строка сжимается). Раздел, формат, обозначение, наименование, примечание, количество (в параметр количества детали или в BOM сборки) записываются в 3D-модели кнопками «Сохранить изменения» и «Сформировать», позиции BOM — только «Сформировать».\r\n" +
+                       "У документов X отмечает применимость к исполнению и остаётся в спецификации. Знак $ в тексте — конец строки. «Сохранить изменения» и «Сформировать» записывают свойства и количества компонентов в модели. «Сформировать» также обновляет позиции BOM.\r\n" +
                        "Несколько строк — Ctrl/Shift (по ячейкам или по заголовкам строк слева); правая кнопка — раздел для всех выделенных строк. " +
                        "Серые строки «свободная строка» — пустые строки листа между разделами; удалить — Delete или «Удалить» (только в этом чертеже, параметры не меняются)." };
             tpSpec.Controls.Add(grid);
-            tpSpec.Controls.Add(showHidden);
+            tpSpec.Controls.Add(legend);
             tpSpec.Controls.Add(hint);
 
             execGrid = new DataGridView { Dock = DockStyle.Fill, AllowUserToAddRows = false, AllowUserToDeleteRows = false, RowHeadersVisible = false };
@@ -312,7 +320,8 @@ namespace GroupSpecB
             grid.Columns.Add(sec);
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Format", HeaderText = "Ф.", Width = 38 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Zone", HeaderText = "Зона", Width = 40 });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Pos", HeaderText = "Поз.", Width = 40 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Pos", HeaderText = "Поз.", Width = 40,
+                ToolTipText = "Цвет показывает результат проверки выносок. Наведите указатель на номер для подробностей." });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Designation", HeaderText = "Обозначение", Width = 210 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Наименование", Width = 220 });
             foreach (Execution e in data.QtyExecutions())
@@ -394,6 +403,29 @@ namespace GroupSpecB
             }
         }
 
+        static Color PositionColor(PositionStatus state)
+        {
+            switch (state)
+            {
+                case PositionStatus.Found: return Color.FromArgb(216, 244, 222);
+                case PositionStatus.Missing: return Color.FromArgb(255, 219, 219);
+                case PositionStatus.Mismatch: return Color.FromArgb(255, 241, 181);
+                default: return Color.Empty;
+            }
+        }
+
+        void UpdatePositionCell(DataGridViewCell cell, SpecRow row)
+        {
+            string tip;
+            Color color = PositionColor(DrawingPositions.Status(data.DrawingPositions, row, out tip));
+            cell.ToolTipText = tip;
+            cell.Style.BackColor = color;
+            cell.Style.ForeColor = color.IsEmpty ? Color.Empty : Color.Black;
+            cell.Style.SelectionBackColor = color.IsEmpty ? Color.Empty :
+                Color.FromArgb(color.R - 20, color.G - 20, color.B - 20);
+            cell.Style.SelectionForeColor = cell.Style.ForeColor;
+        }
+
         void AddSpecRow(SpecRow r, Font bold)
         {
             int i = grid.Rows.Add();
@@ -404,11 +436,20 @@ namespace GroupSpecB
             gr.Cells["Section"].Value = r.Section;
             gr.Cells["Format"].Value = r.Format;
             gr.Cells["Zone"].Value = r.Zone;
-            gr.Cells["Pos"].Value = r.Pos;
+            gr.Cells["Pos"].ReadOnly = r.IsDocument;
+            gr.Cells["Pos"].Value = r.IsDocument ? "" : r.Pos;
+            UpdatePositionCell(gr.Cells["Pos"], r);
             gr.Cells["Designation"].Value = r.Designation;
             gr.Cells["Name"].Value = r.Name;
             gr.Cells["Note"].Value = r.Note;
-            foreach (Execution e in data.QtyExecutions()) gr.Cells["Q:" + e.Key].Value = r.GetQty(e.Key);
+            foreach (Execution e in data.QtyExecutions())
+            {
+                DataGridViewCell qty = gr.Cells["Q:" + e.Key];
+                qty.ReadOnly = r.IsDocument && data.Is2106;
+                qty.Value = r.SpecQty(e.Key, data.Is2106);
+                if (r.IsDocument) qty.ToolTipText = data.Is2106 ? "Для документов количество не указывают."
+                    : "X — документ применяется в этом исполнении. Очистите ячейку, чтобы снять отметку.";
+            }
             Color back = r.Source == RowSource.Bom ? Color.White : r.Source == RowSource.Model ? Color.FromArgb(225, 240, 255) : Color.FromArgb(255, 250, 215);
             if (r.Hidden) back = Color.Gainsboro;
             gr.DefaultCellStyle.BackColor = back;
@@ -451,20 +492,22 @@ namespace GroupSpecB
             if (col.StartsWith("Q:"))
             {
                 string ex = col.Substring(2);
-                double qv;
-                string qs = s.Trim();
-                if (SpecLogic.TryParseQty(qs, out qv)) { qs = SpecLogic.FormatQty(qv); loading = true; gr.Cells[e.ColumnIndex].Value = qs; loading = false; }
-                r.SetQty(ex, qs);
-                r.MarkEdited("Qty:" + ex);
+                EditQty(r, ex, s);
+                loading = true;
+                gr.Cells[e.ColumnIndex].Value = r.SpecQty(ex, data.Is2106);
+                loading = false;
             }
             else
             {
                 switch (col)
                 {
-                    case "Section": r.Section = s; break;
+                    case "Section": r.SetSection(s); break;
                     case "Format": r.Format = s; break;
                     case "Zone": r.Zone = s; break;
-                    case "Pos": r.Pos = s; break;
+                    case "Pos":
+                        r.Pos = s;
+                        UpdatePositionCell(gr.Cells["Pos"], r);
+                        break;
                     case "Designation": r.Designation = s; break;
                     case "Name": r.Name = s; break;
                     case "Note": r.Note = s; break;
@@ -473,7 +516,14 @@ namespace GroupSpecB
                 r.MarkEdited(col);
             }
             gr.Cells[e.ColumnIndex].Style.Font = new Font(grid.Font, FontStyle.Bold);
-            if (col == "Section")
+            bool regroup = col == "Section";
+            if ((col == "Designation" || col == "Name") && !r.IsEdited("Section") && !r.IsDocument &&
+                SpecLogic.AutoSection(r.Section, r.Designation, r.Name) == Sections.Documentation)
+            {
+                r.SetSection(Sections.Documentation);
+                regroup = true;
+            }
+            if (regroup)
             {
                 SpecLogic.GroupBySection(data);
                 BeginInvoke((MethodInvoker)FillGrid);
@@ -525,7 +575,7 @@ namespace GroupSpecB
             foreach (SpecRow r in rows)
             {
                 if (r.Section == section) continue;
-                r.Section = section;
+                r.SetSection(section);
                 r.MarkEdited("Section");
                 n++;
             }
@@ -622,7 +672,8 @@ namespace GroupSpecB
             finally { Cursor = Cursors.Default; }
             LoadAll();
             if (err != null) MessageBox.Show(this, err, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            else SetStatus("Изменения записаны в 3D-модели, строки спецификации перечитаны из BOM.");
+            else SetStatus("Изменения записаны в 3D-модели, строки перечитаны из BOM." +
+                (data.DrawingPositions == null ? "" : " Позиции заново сверены с выносками чертежа."));
         }
 
         void OnAddExecution(object sender, EventArgs e)
@@ -727,7 +778,6 @@ namespace GroupSpecB
             Marker marker = grid.CurrentRow != null ? grid.CurrentRow.Tag as Marker : null;
             string section = sel.Count > 0 ? sel[sel.Count - 1].Section : marker != null ? marker.Section : Sections.Documentation;
             SpecRow r = new SpecRow { Source = RowSource.Manual, Section = section };
-            r.MarkEdited("Section");
             int at = sel.Count > 0 ? data.Rows.IndexOf(sel[sel.Count - 1]) + 1 : data.Rows.Count;
             data.Rows.Insert(at, r);
             data.ManualOrder = true;
@@ -795,20 +845,32 @@ namespace GroupSpecB
             SelectSpecRows(sel);
         }
 
+        void EditQty(SpecRow r, string exec, string value)
+        {
+            if (r.IsDocument && data.Is2106) return;
+            string s = value.Trim();
+            double q;
+            if (r.IsDocument) s = SpecRow.DocumentMark(s);
+            else if (SpecLogic.TryParseQty(s, out q)) s = SpecLogic.FormatQty(q);
+            r.SetQty(exec, s);
+            r.MarkEdited("Qty:" + exec);
+        }
+
         void OnFillQty(object sender, EventArgs e)
         {
             Commit();
             List<SpecRow> sel = SelectedRows();
             if (sel.Count == 0) { SetStatus("Выделите строки."); return; }
-            string def = sel[0].Section == Sections.Documentation ? "X" : "1";
+            bool onlyDocs = sel.TrueForAll(r => r.IsDocument);
+            if (onlyDocs && data.Is2106) { SetStatus("По ГОСТ 2.106 для документов количество не указывают."); return; }
+            string def = onlyDocs ? "X" : "1";
             string v = Microsoft.VisualBasic.Interaction.InputBox(
                 "Количество (для документов — X) во всех включённых исполнениях.\r\nПустое значение очищает графы.",
                 "Количество на исполнение", def);
             foreach (SpecRow r in sel)
                 foreach (Execution ex in data.QtyExecutions())
                 {
-                    r.SetQty(ex.Key, v.Trim());
-                    r.MarkEdited("Qty:" + ex.Key);
+                    EditQty(r, ex.Key, v);
                 }
             FillGrid();
             SelectSpecRows(sel);

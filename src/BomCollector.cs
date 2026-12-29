@@ -128,7 +128,7 @@ namespace GroupSpecB
                         List<string[]> changes;
                         bool wasDirty = d.Dirty; // до расчёта массы: он может пометить документ изменённым
                         string mass = null;
-                        if (modifiable && !r.IsEdited("Note") && NoteLogic.IsNoDrawing(r.Format)) { step = "расчёт массы"; mass = MassOf(d); }
+                        if (modifiable && !r.IsDocument && !r.IsEdited("Note") && NoteLogic.IsNoDrawing(r.Format)) { step = "расчёт массы"; mass = MassOf(d); }
                         step = "чтение свойств";
                         try { changes = Changes(d.PropertySets, r, title, mass); }
                         catch (Exception ex)
@@ -187,7 +187,8 @@ namespace GroupSpecB
                 // (и в редакторе больше не выделяются жирным)
                 if (desOk) r.Edited.Remove("Designation");
                 if (nameOk) r.Edited.Remove("Name");
-                if (secOk) r.Edited.Remove("Section");
+                // Сохраняем явное исключение из автораспознавания документов при перечитывании BOM.
+                if (secOk && SpecLogic.AutoSection(r.Section, r.Designation, r.Name) == r.Section) r.Edited.Remove("Section");
                 if (fmtOk && Sections.HasFormat(r.Section)) r.Edited.Remove("Format");
                 if (noteOk) r.Edited.Remove("Note");
             }
@@ -756,6 +757,16 @@ namespace GroupSpecB
         public static AssemblyDocument OpenAssembly(Application app, string fullDocumentName, out bool opened)
         {
             opened = false;
+            // У большого чертежа сотни загруженных документов. Сначала ищем точное
+            // имя напрямую, без полного обхода коллекции для каждого исполнения.
+            try
+            {
+                Document doc = app.Documents.ItemByName[fullDocumentName];
+                if (doc != null && doc.DocumentType == DocumentTypeEnum.kAssemblyDocumentObject &&
+                    string.Equals(doc.FullDocumentName, fullDocumentName, StringComparison.OrdinalIgnoreCase))
+                    return (AssemblyDocument)doc;
+            }
+            catch { } // документ ещё не открыт или Inventor не разрешил имя состояния
             // сначала точное совпадение полного имени: у документа состояния модели «файл<состояние>»
             // то же имя файла, что и у самой сборки, но BOM у него не читается
             foreach (Document d in app.Documents)
@@ -914,19 +925,6 @@ namespace GroupSpecB
                 it.Name = NameOf(ps, settings.NameProperty);
                 it.Format = UserProp(ps, "LastFormat", "Формат");
                 it.Note = NoteOf(ps);
-                if (compDoc != null && PropExpression(ps, Summary, "Comments") == NoteLogic.MassExpression)
-                {
-                    // Mass& могла устареть (обновится при «Сформировать») — показываем текущую массу
-                    string mass = MassOf(compDoc);
-                    if (mass != null) it.Note = NoteLogic.MassNote(mass);
-                }
-                else if (it.Note == "" && NoteLogic.IsNoDrawing(it.Format))
-                {
-                    // деталь без чертежа: в примечании масса (в модель формула «=<Mass&> кг» пишется при «Сформировать»)
-                    string mass = compDoc != null ? MassOf(compDoc) : null;
-                    if (mass == null) mass = UserProp(ps, NoteLogic.MassProp);
-                    if (mass != "") it.Note = NoteLogic.MassNote(mass);
-                }
 
                 // для членов iPart / iAssembly действует значение фабрики (туда пишет надстройка),
                 // своя копия у члена может быть устаревшей
@@ -944,7 +942,19 @@ namespace GroupSpecB
                     else if (isAsm) sec = Sections.Assemblies;
                     else sec = Sections.Parts;
                 }
-                it.Section = sec;
+                it.Section = SpecLogic.AutoSection(sec, it.Designation, it.Name);
+                bool autoMass = compDoc != null && PropExpression(ps, Summary, "Comments") == NoteLogic.MassExpression;
+                if (it.Section == Sections.Documentation)
+                {
+                    if (autoMass) it.Note = "";   // прежняя формула для детали без чертежа
+                }
+                else if (autoMass || it.Note == "" && NoteLogic.IsNoDrawing(it.Format))
+                {
+                    // У детали без чертежа показываем текущую массу, даже если Mass& устарела.
+                    string mass = compDoc != null ? MassOf(compDoc) : null;
+                    if (mass == null) mass = UserProp(ps, NoteLogic.MassProp);
+                    if (mass != "") it.Note = NoteLogic.MassNote(mass);
+                }
                 eb.Items.Add(it);
             }
             return eb;

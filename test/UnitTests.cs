@@ -30,6 +30,10 @@ static class UnitTests
         Run("Подписи граф исполнений", ExecutionLabels);
         Run("Исполнения с буквенным индексом «-К.01» и порядок граф", LetterExecutions);
         Run("Позиции и резерв между разделами", Positions);
+        Run("Перенумерация объединённых строк BOM", PhantomBom);
+        Run("Сверка полной таблицы iAssembly", FactoryMatches);
+        Run("Отметки позиций на чертеже", BalloonMarks);
+        Run("Документация из BOM и применяемость", Documentation);
         Run("Варианты одной детали по возрастанию обозначения", VariantOrder);
         Run("Сокращение «-02» только для обозначений ЕСКД", Abbreviation);
         Run("Запись длиннее листа", LongRecord);
@@ -89,6 +93,90 @@ static class UnitTests
     }
 
     // ------------------------------------------------------------------ проверки
+
+    static void PhantomBom()
+    {
+        SpecData data = new SpecData();
+        SpecRow profile = new SpecRow { Source = RowSource.Bom, Key = "profile", Designation = "100.32.16.00.00-01",
+                                      Name = "Профиль подсветки", Pos = "35", BomItem = "23" };
+        profile.MergedKeys.Add("other");
+        data.Rows.Add(profile);
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "screw", Name = "Винт$М6х16", Pos = "69" });
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "doc", Designation = "100 ГЧ", Section = Sections.Documentation, Pos = "7" });
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "hidden", Designation = "123", Hidden = true, Pos = "2" });
+        data.Rows.Add(new SpecRow { Source = RowSource.Manual, Designation = "456", Pos = "3" });
+        BomPositions positions = new BomPositions(data);
+        string pos;
+        Check(positions.TryByFile("OTHER", out pos) && pos == "35", "слитый файл связан с той же позицией");
+        Check(positions.TryByFile("doc", out pos) && pos == null, "номер документа не переносится в BOM");
+        Check(!positions.TryByFile(null, out pos) && !positions.TryByFile("phantom", out pos),
+              "для неизвестной ссылки фантомной сборки требуется выгрузка");
+        string[] lines = { "Номер\tОписание\tОбозначение",
+                           "70\tПрофиль подсветки\t100.32.16.00.00-01",
+                           "69\tВинт M6x16\t", "71\tЧертёж\t100 ГЧ", "72\tСкрытая\t123", "73\tРучная\t456" };
+        string[] before = { "70", "69", "71", "72", "73" };
+        string[] desired = new string[before.Length];
+        HashSet<int> missing = new HashSet<int> { 0, 1, 2, 3, 4 };
+        positions.ResolveExport(lines, before, missing, desired);
+        Eq("35", desired[0], "фантомная строка определяется по полному обозначению независимо от номера члена");
+        Eq("69", desired[1], "стандартное изделие без обозначения определяется по наименованию");
+        Check(desired[2] == null && desired[3] == null && desired[4] == null, "нет позиций из документов, исключённых и ручных строк");
+        string[] plan = BomPositions.Plan(before, desired);
+        Eq("35,69,71,72,73", string.Join(",", plan), "70 → 35 без смещения служебных номеров");
+        Eq(string.Join(",", plan), string.Join(",", BomPositions.Plan(plan, desired)), "повторная запись не меняет номера");
+        Eq("6,5,7,8", string.Join(",", BomPositions.Plan(new[] { "5", "1", "7", "7" }, new[] { null, "5", null, null })),
+           "резерв свободных номеров до устранения конфликтов");
+        string[] test = { "Item\tPart Number\tDescription", "70\t100.32.16.00.00-02\tПрофиль подсветки" };
+        string[] one = { null };
+        positions.ResolveExport(test, new[] { "70" }, missing, one);
+        Eq(null, one[0], "другое исполнение с тем же наименованием не подходит");
+        test[1] = "70\t100.32.16.00.00-01\t*Разные*";
+        positions.ResolveExport(test, new[] { "70" }, new HashSet<int>(), one);
+        Eq(null, one[0], "строки вне выбранных исполнений пропускаются");
+        one[0] = "17";
+        positions.ResolveExport(test, new[] { "70" }, missing, one);
+        Eq("17", one[0], "связь по файлу имеет приоритет");
+        bool rejected = false;
+        try { positions.ResolveExport(test, new[] { "9" }, missing, one); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected, "порядок выгрузки не совпадает с BOM");
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "another", Designation = profile.Designation, Pos = "36" });
+        rejected = false;
+        try { new BomPositions(data).ResolveExport(test, new[] { "70" }, missing, new string[1]); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected, "неоднозначное обозначение не назначается");
+    }
+
+    static void FactoryMatches()
+    {
+        SpecData data = new SpecData();
+        SpecRow item = new SpecRow { Source = RowSource.Bom, Key = "profile", Designation = "100.32.16.00.00-01", Pos = "35" };
+        SpecRow doc = new SpecRow { Source = RowSource.Bom, Key = "drawing", Section = Sections.Documentation, Designation = "100 ГЧ" };
+        doc.MarkEdited("Designation");
+        data.Rows.Add(item);
+        data.Rows.Add(doc);
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "screw", Name = "Винт М6х16", Pos = "69" });
+        data.Rows.Add(new SpecRow { Source = RowSource.Manual, Name = "Вручную", Pos = "7" });
+        string[] lines = { "Номер\tОбозначение\tОписание", "69\t\tВинт M6x16", "35\t100.32.16.00.00-01\tПрофиль", "71\t100 ГЧ\tЧертёж" };
+        string[] numbers = { "69", "35", "71" };
+        string[] result;
+        BomPositions positions = new BomPositions(data);
+        Check(positions.FactoryMatches(lines, numbers, out result), "вся таблица совпадает, включая документ без позиции");
+        Eq("69,35,", string.Join(",", result), "проверка блокировок в порядке BOM, без служебного номера");
+        item.Pos = "36";
+        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "смена позиции требует перенумерации по исполнениям");
+        item.Pos = "35";
+        lines[2] = "35\t100.32.16.00.00-02\tПрофиль";
+        Check(!positions.FactoryMatches(lines, numbers, out result), "подмена исполнения не даёт пропустить проверку");
+        lines[2] = "35\t\tВинт М6х16";
+        Check(!positions.FactoryMatches(lines, numbers, out result), "повтор в выгрузке требует полного обхода");
+        lines[2] = "35\t100.32.16.00.00-01\tПрофиль";
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "extra", Name = "Гайка", Pos = "70" });
+        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "не все строки спецификации попали в выгрузку");
+        data.Rows.RemoveAt(data.Rows.Count - 1);
+        doc.Designation = item.Designation;
+        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "дубли в спецификации требуют полного обхода");
+    }
 
     static void SplitExecution()
     {
@@ -277,6 +365,145 @@ static class UnitTests
         Eq("01", data.Executions[1].Label, "подпись -01");
         Eq("02", data.Executions[2].Label, "подпись -02");
         Eq("АБВГ.100000.001", SpecLogic.BaseDesignation(data), "базовое обозначение");
+    }
+
+    static void BalloonMarks()
+    {
+        SpecRow row = new SpecRow { Key = "part.ipt", Pos = "7", MergedKeys = { "copy.ipt" } };
+        string tip;
+        Eq(PositionStatus.Unchecked, DrawingPositions.Status(null, row, out tip), "при запуске из сборки чертёж не проверяли");
+        SpecData data = new SpecData { Rows = { row } };
+        DrawingPositions marks = new DrawingPositions(data);
+        marks.Add("other.ipt", "7");
+        Eq(PositionStatus.Missing, DrawingPositions.Status(marks, row, out tip), "тот же номер в другой сборке не подтверждает позицию");
+        marks.Add("PART.ipt", " 12 ", "Лист 3");
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, row, out tip), "номер отличается");
+        Check(tip.Contains("12") && tip.Contains("Лист 3"), "подсказка указывает выноску и лист");
+        row.Pos = "12";
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, row, out tip), "проверка после изменения номера");
+        marks.Add("copy.ipt", "7");
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, row, out tip), "совпадение на одном листе не скрывает расхождение на другом");
+        marks = new DrawingPositions(data);
+        marks.Add("copy.ipt", "12");
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, row, out tip), "выноска ссылается на один из слитых файлов");
+        row.Pos = "";
+        Eq(PositionStatus.Unchecked, DrawingPositions.Status(marks, row, out tip), "без позиции отметка не нужна");
+        row.Pos = "7"; row.Section = Sections.Documentation;
+        Eq(PositionStatus.Unchecked, DrawingPositions.Status(marks, row, out tip), "у документа нет отметки");
+        row = new SpecRow { Pos = "12" };
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, row, out tip), "строка без модели проверяется по номеру");
+        marks.Add(null, "4");
+        row.Key = "part2.ipt"; row.Pos = "4";
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, row, out tip), "выноска без ссылки на компонент");
+        marks.Incomplete = true;
+        row.Pos = "1";
+        Eq(PositionStatus.Unchecked, DrawingPositions.Status(marks, row, out tip), "ошибка доступа не означает отсутствие выноски");
+        data.DrawingPositions = marks;
+        Check(!data.ToXml().Contains("DrawingPositions"), "проверка не сохраняется в атрибуте чертежа");
+
+        Execution left = Exec("left.iam"), right = Exec("right.iam");
+        SpecRow baseCover = new SpecRow { Key = "base.ipt", Pos = "43", Qty = { new QtyEntry(left.Key, "1") } };
+        SpecRow cover = new SpecRow { Key = "cover.ipt", Pos = "45", Qty = { new QtyEntry(right.Key, "1") } };
+        data = new SpecData { Executions = { left, right }, Rows = { baseCover, cover } };
+        marks = new DrawingPositions(data);
+        marks.Add("base.ipt", "45", "Лист 6", "RIGHT.iam", "45", () => new List<string> { "phantom.iam", "cover.ipt" });
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, cover, out tip), "исполнение крышки под стрелкой, внутри фантомной сборки");
+        Eq(PositionStatus.Missing, DrawingPositions.Status(marks, baseCover, out tip), "чужое исполнение не получает отметку");
+        cover.Pos = "47";
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, cover, out tip), "связь с исполнением после перенумерации");
+        marks = new DrawingPositions(data);
+        marks.Add("base.ipt", "47", "Лист 6", right.Key, "47");
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, cover, out tip), "выноска без геометрии, номер из текущего исполнения");
+        marks.Add("base.ipt", "46*", "Лист 8", right.Key, "47");
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, cover, out tip), "ручная подмена номера в исполнении");
+        Check(tip.Contains("46*") && tip.Contains("Лист 8"), "выводится фактический текст переопределения");
+        marks = new DrawingPositions(data);
+        marks.Add(null, "70", "Лист 4", right.Key, "70", () => new List<string> { "cover.ipt" });
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, cover, out tip), "ссылка на BOM потеряна, стрелка указывает на компонент");
+        SpecRow profile = new SpecRow { Source = RowSource.Bom, Key = "profile", Designation = "100.32.16.00.00-01",
+            Pos = "35", Qty = { new QtyEntry(right.Key, "1") } };
+        data.Rows.Add(profile);
+        marks = new DrawingPositions(data);
+        marks.Add(null, "135", "Лист 3", right.Key, "35", null, profile.Designation);
+        marks.Add("profile", "35", "Лист 4", right.Key);
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, profile, out tip), "подмена в выноске без геометрии и файла видна вместе с правильной");
+        Check(tip.Contains("135") && tip.Contains("Лист 3"), "подсказка по обозначению из DrawingBOM");
+        marks = new DrawingPositions(data);
+        marks.Add(null, "35", "Лист 3", right.Key, "35", null, profile.Designation);
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, profile, out tip), "повторная проверка не хранит старое расхождение");
+        Check(tip.Contains("Лист 3") && !tip.Contains("135"), "подсказка после снятия подмены");
+        marks = new DrawingPositions(data);
+        marks.Add(null, "135", "Лист 3", left.Key, "35", null, profile.Designation);
+        Eq(PositionStatus.Missing, DrawingPositions.Status(marks, profile, out tip), "деталь отсутствует в исполнении вида");
+        data.Rows.Add(new SpecRow { Source = RowSource.Bom, Designation = profile.Designation, Pos = "36" });
+        marks = new DrawingPositions(data);
+        marks.Add(null, "135", "Лист 3", right.Key, "35", null, profile.Designation);
+        Eq(PositionStatus.Missing, DrawingPositions.Status(marks, profile, out tip), "подмена не приписывается строке с неоднозначным обозначением");
+    }
+
+    static void Documentation()
+    {
+        const string des = "АБВГ.123456.789";
+        foreach (string code in new[] { "ГЧ", "э5", "ТУ", "МЧ", "ВО", "УЧ", "ПЗ", "ПМ", "ВД", "ВП", "ПЭ3", "ТГ4", "С0", "Е1" })
+        {
+            Eq(Sections.Documentation, SpecLogic.AutoSection(Sections.Parts, des + "-01" + code, ""), "код документа " + code);
+            Eq(des + "-01", SpecLogic.StripDocCode(des + "-01 " + code), "сохраняется исполнение перед " + code);
+        }
+        Eq(Sections.Documentation, SpecLogic.AutoSection(Sections.Other, "Э5", ""), "виртуальный компонент с коротким кодом");
+        Eq(Sections.Documentation, SpecLogic.AutoSection(Sections.Parts, "", "Габаритный чертёж"), "по полному наименованию");
+        Eq(Sections.Documentation, SpecLogic.AutoSection(Sections.Parts, "", "ТУ"), "по коду в наименовании");
+        Eq(Sections.Assemblies, SpecLogic.AutoSection(Sections.Assemblies, des + "СБ", ""), "не переносим сборку");
+        foreach (string part in new[] { des + "-Д", des + "-ВД", des + "-К.01", des + "СП", des + "ЧД", des + "Э8", "Кабель по ТУ", "ТУ 1234-56", "ХОМУТУ" })
+            Eq(Sections.Parts, SpecLogic.AutoSection(Sections.Parts, part, "Деталь"), "не документ " + part);
+        Eq(des + "-К", SpecLogic.StripDocCode(des + "-КСБ"), "буквенное исполнение перед СБ");
+        Eq("X", SpecRow.DocumentMark("х"), "кириллическая отметка документа");
+        Eq("", SpecRow.DocumentMark("0,0"), "ноль не означает применяемость");
+
+        Execution main = Exec(des), e1 = Exec(des + "-01");
+        ExecutionBom first = Bom(main, Item("tu", des + ".ТУ", "", Sections.Parts, "2"),
+            Item("g", des + "ГЧ", "", Sections.Parts, "1"), Item("g2", des + "ГЧ", "", Sections.Parts, "3"),
+            Item("part", "АБВГ.123456.990", "Скоба", Sections.Parts, "3"));
+        ExecutionBom second = Bom(e1, Item("e", des + " Э5", "", Sections.Other, "2"),
+            Item("tu", des + ".ТУ", "", Sections.Parts, "5"));
+        SpecData data = Merge(first, second);
+        SpecRow g = data.Rows[0], e = data.Rows[1], tu = data.Rows[2];
+        Check(g.Key == "g" && e.Key == "e" && tu.Key == "tu", "порядок документов ГЧ, Э5, ТУ");
+        Check(g.IsDocument && e.IsDocument && tu.IsDocument && g.Pos == "" && e.Pos == "" && tu.Pos == "", "отдельный раздел без позиций");
+        Eq("1", data.Rows[3].Pos, "документы не занимают номера");
+        Eq("X", g.GetQty(main.Key), "количества копий ГЧ дают одну отметку");
+        Eq("", g.GetQty(e1.Key), "нет ГЧ в -01");
+        Eq("", e.GetQty(main.Key), "нет Э5 в основном исполнении");
+        Eq("X", e.GetQty(e1.Key), "Э5 в -01");
+        Check(tu.GetQty(main.Key) == "X" && tu.GetQty(e1.Key) == "X", "ТУ в обоих исполнениях");
+        foreach (string type in new[] { SpecTypes.Gost2113, SpecTypes.Gost2113Form5 })
+        {
+            data.SpecType = type;
+            SpecLine l = DataLines(Layout.Build(data)).Find(x => x.Row == e && x.FirstOfRow);
+            Check(l.Qty[0] == "" && l.Qty[1] == "X" && l.Pos == "", type + " — отметка только под -01");
+        }
+        data.SpecType = SpecTypes.Gost2106;
+        List<SpecLine> lines = DataLines(Layout.Build(data));
+        Check(!lines.Exists(l => l.Row == e), "в единичную СП не входит документ другого исполнения");
+        Check(lines.Exists(l => l.Row == g && l.FirstOfRow && string.IsNullOrEmpty(l.Qty[0])), "пустая графа документа в единичной СП");
+        e1.Enabled = false;
+        Check(!DataLines(Layout.Build(data)).Exists(l => l.Row == e), "документ отключённого исполнения не входит в единичную СП");
+        data.SpecType = SpecTypes.Gost2113;
+        Check(!DataLines(Layout.Build(data)).Exists(l => l.Row == e), "документ отключённого исполнения не входит в групповую СП");
+        e1.Enabled = true;
+        g.Section = Sections.Parts; g.Pos = "19"; g.MarkEdited("Pos");
+        e.SetQty(e1.Key, ""); e.MarkEdited("Qty:" + e1.Key);
+        data = SpecData.FromXml(data.ToXml());
+        SpecLogic.Merge(data, new List<ExecutionBom> { first, second });
+        g = data.Rows.Find(r => r.Key == "g");
+        Check(g.IsDocument && g.Pos == "" && !g.IsEdited("Pos"), "очистка старой позиции без перенумерации");
+        Eq("", data.Rows.Find(r => r.Key == "e").GetQty(e1.Key), "ручное снятие X сохраняется");
+        g.SetSection(Sections.Parts); g.MarkEdited("Section");
+        SpecLogic.Merge(data, new List<ExecutionBom> { first, second });
+        Eq("4", g.GetQty(main.Key), "явный возврат в детали сохраняет количество");
+        first.Items.Add(Item("sb", des + " СБ", "Сборочный чертеж", Sections.Parts, "1"));
+        data.Settings.AddAssemblyDrawing = true;
+        SpecLogic.Merge(data, new List<ExecutionBom> { first, second });
+        Check(!data.Rows.Exists(r => r.Key == SpecLogic.AsmDrawingKey), "не дублируем сборочный чертёж из BOM");
     }
 
     static void Positions()

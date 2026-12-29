@@ -4,11 +4,167 @@ using Inventor;
 
 namespace GroupSpecB
 {
-    /// <summary>Ссылки «поз.» на листах чертежа после перенумерации BOM: общие и выносные примечания,
-    /// таблицы, тексты эскизов листов и видов, подсказки эскизных обозначений (технические требования).
-    /// Листы спецификации пропускаются.</summary>
+    /// <summary>Чтение позиционных выносок и обновление текстовых ссылок «поз.» после
+    /// перенумерации BOM. Листы спецификации пропускаются.</summary>
     public static class DrawingPosRefs
     {
+        /// <summary>Только позиционные выноски Inventor, включая все номера составной выноски.
+        /// Ссылки «поз.» в тексте не означают, что позиция проставлена на виде.</summary>
+        public static DrawingPositions ReadBalloons(DrawingDocument dwg, SpecData data, bool afterSave = false)
+        {
+            if (dwg == null) return null;
+            DrawingPositions result = new DrawingPositions(data);
+            try
+            {
+                bool checkViews = afterSave && dwg.RequiresUpdate;
+                foreach (Sheet sheet in dwg.Sheets)
+                {
+                    if (SpecSession.IsSpecSheet(sheet)) continue;
+                    try
+                    {
+                        if (sheet.Balloons.Count == 0) continue;
+                        // Изменения состава и положения сборки могут оставить в неактивном
+                        // листе старые выноски. Изменения шаблона листа пересчёта не требуют.
+                        if (checkViews && NeedsBalloonUpdate(sheet, null))
+                        {
+                            if (dwg.DrawingSettings.DeferUpdates) { result.Incomplete = true; continue; }
+                            sheet.Update();
+                        }
+                        string name = sheet.Name;
+                        foreach (Balloon balloon in sheet.Balloons) ReadBalloon(balloon, name, result);
+                    }
+                    catch (Exception ex) { result.Incomplete = true; Log.Write("Выноски листа", ex); }
+                }
+            }
+            catch (Exception ex) { result.Incomplete = true; Log.Write("Выноски чертежа", ex); }
+            return result;
+        }
+
+        static bool NeedsBalloonUpdate(Sheet sheet, IDictionary<string, string> changes)
+        {
+            foreach (Balloon balloon in sheet.Balloons)
+                foreach (BalloonValueSet value in balloon.BalloonValueSets)
+                {
+                    string old = value.Value;
+                    if (string.IsNullOrWhiteSpace(old)) continue;
+                    old = old.Trim();
+                    if (changes != null && !changes.ContainsKey(old)) continue;
+                    if (value.Static || !string.IsNullOrEmpty(value.OverrideValue)) continue;
+                    // При обновлении одного листа Inventor может сразу обновить все
+                    // выноски общей DrawingBOM. В том числе при обмене номеров местами.
+                    try
+                    {
+                        DrawingBOMRow row = value.ReferencedRow;
+                        if (row != null && !row.Custom && row.BOMRow.ItemNumber != old) return true;
+                    }
+                    catch { if (changes != null) return true; }
+                }
+            return false;
+        }
+
+        /// <summary>Обновляем только листы с выносками изменённых позиций. Полное
+        /// обновление большого чертежа перестраивает в том числе не связанные с ними виды.</summary>
+        public static string UpdateBalloonSheets(DrawingDocument dwg, IDictionary<string, string> changes, Action<string> progress)
+        {
+            if (dwg == null || changes == null || changes.Count == 0) return null;
+            List<string> errors = new List<string>();
+            foreach (Sheet sheet in dwg.Sheets)
+            {
+                if (SpecSession.IsSpecSheet(sheet)) continue;
+                try
+                {
+                    if (!NeedsBalloonUpdate(sheet, changes)) continue;
+                    if (dwg.DrawingSettings.DeferUpdates)
+                        return "Обновление чертежа отложено в его настройках. Обновите виды для пересчёта выносок.";
+                    if (progress != null) progress("Обновление выносок на листе " + sheet.Name);
+                    sheet.Update();
+                }
+                catch (Exception ex) { errors.Add(sheet.Name + " — " + ex.Message); }
+            }
+            return errors.Count == 0 ? null : "Не удалось обновить выноски на листах: " + string.Join(", ", errors);
+        }
+
+        // У фантомной сборки в спецификацию входит вложенная деталь. Идём от сборки
+        // к детали и выбираем первый компонент, который действительно есть в СП.
+        static List<string> LeaderPath(Balloon balloon)
+        {
+            List<string> keys = new List<string>();
+            try
+            {
+                foreach (LeaderNode node in balloon.Leader.AllLeafNodes)
+                {
+                    GeometryIntent intent = node.AttachedEntity;
+                    DrawingCurve curve = intent == null ? null : intent.Geometry as DrawingCurve;
+                    if (curve == null) continue;
+                    object model = curve.ModelGeometry;
+                    ComponentOccurrence occurrence = model is EdgeProxy ? ((EdgeProxy)model).ContainingOccurrence
+                        : model is FaceProxy ? ((FaceProxy)model).ContainingOccurrence
+                        : model is VertexProxy ? ((VertexProxy)model).ContainingOccurrence : null;
+                    if (occurrence == null) continue;
+                    foreach (ComponentOccurrence part in occurrence.OccurrencePath)
+                        keys.Add(((Document)part.Definition.Document).FullDocumentName);
+                }
+            }
+            catch { }   // у некоторых выносок Inventor не предоставляет геометрию
+            return keys;
+        }
+
+        static string DrawingDesignation(DrawingBOMRow row)
+        {
+            // Колонки зависят от шаблона и языка Inventor. Находим свойство Part Number по ID.
+            int i = 0;
+            foreach (DrawingBOMColumn column in row.Parent.DrawingBOMColumns)
+            {
+                i++;
+                if (column.PropertyType != PropertyTypeEnum.kFileProperty) continue;
+                string set;
+                int id;
+                column.GetFilePropertyId(out set, out id);
+                if (id == (int)PropertiesForDesignTrackingPropertiesEnum.kPartNumberDesignTrackingProperties &&
+                    string.Equals(set, "{32853F0F-3444-11D1-9E93-0060B03C1CA6}", StringComparison.OrdinalIgnoreCase))
+                    return row[i].Value;
+            }
+            return null;
+        }
+
+        static void ReadBalloon(Balloon balloon, string sheet, DrawingPositions result)
+        {
+            try
+            {
+                if (!balloon.Layer.Visible) return;
+                string view = null;
+                try { view = balloon.ParentView.ReferencedDocumentDescriptor.FullDocumentName; } catch { }
+                // Только первая позиция составной выноски относится к геометрии под стрелкой.
+                Func<List<string>> path = () => LeaderPath(balloon);
+                foreach (BalloonValueSet value in balloon.BalloonValueSets)
+                {
+                    try
+                    {
+                        string item = null;
+                        try { item = value.ItemNumber; } catch { }   // пользовательская выноска без строки BOM
+                        string number = value.OverrideValue;
+                        if (string.IsNullOrEmpty(number)) number = value.Value;
+                        if (string.IsNullOrEmpty(number)) number = item;
+                        string key = null, designation = null;
+                        try
+                        {
+                            DrawingBOMRow row = value.ReferencedRow;
+                            if (row != null && !row.Custom)
+                            {
+                                key = BomCollector.RowKey(row.BOMRow);
+                                if (key == null) designation = DrawingDesignation(row);
+                            }
+                        }
+                        catch { }   // номер остаётся доступен и без ссылки на строку BOM
+                        result.Add(key, number, sheet, view, item, path, designation);
+                    }
+                    catch (Exception ex) { result.Incomplete = true; Log.Write("Номер выноски", ex); }
+                    path = null;
+                }
+            }
+            catch (Exception ex) { result.Incomplete = true; Log.Write("Позиционная выноска", ex); }
+        }
+
         /// <summary>Заменяет старые номера позиций новыми. Возвращает отчёт или null, если замен не было.</summary>
         public static string Update(DrawingDocument dwg, IDictionary<string, string> map)
         {

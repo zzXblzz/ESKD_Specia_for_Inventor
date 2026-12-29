@@ -86,6 +86,25 @@ namespace GroupSpecB
         /// <summary>Перечитывает исполнения и их BOM. Возвращает текст предупреждений или null.</summary>
         public string Refresh(Action<string> progress)
         {
+            return RefreshAndCheckPositions(progress, false);
+        }
+
+        string RefreshAndCheckPositions(Action<string> progress, bool afterSave)
+        {
+            // Состав и ссылки на SpecRow после слияния могут измениться. Даже при
+            // ошибке чтения BOM не показываем отметки из предыдущей проверки.
+            Data.DrawingPositions = null;
+            string warn = RefreshRows(progress);
+            if (Drawing == null) return warn;
+            if (progress != null) progress("Сверка номеров позиций с выносками чертежа…");
+            Data.DrawingPositions = DrawingPosRefs.ReadBalloons(Drawing, Data, afterSave);
+            if (Data.DrawingPositions.Incomplete)
+                warn = (warn == null ? "" : warn + "\r\n") + "Не все выноски удалось проверить. Для непроверенных позиций цвет не задан.";
+            return warn;
+        }
+
+        string RefreshRows(Action<string> progress)
+        {
             try
             {
                 List<Execution> defs = DiscoverExecutions();
@@ -119,7 +138,7 @@ namespace GroupSpecB
             catch (Exception ex) { Log.Write("Количество в моделях", ex); r = "Количество в моделях: ошибка — " + ex.Message; }
             // null — исправленных количеств нет
             if (r != null && (r.Contains("не записано") || r.Contains("ошибка") || r.Contains("сохраните"))) reports.Add(r);
-            string warn = Refresh(progress);
+            string warn = RefreshAndCheckPositions(progress, true);
             if (warn != null) reports.Add(warn);
             return reports.Count == 0 ? null : string.Join("\r\n\r\n", reports);
         }
@@ -228,6 +247,18 @@ namespace GroupSpecB
             {
                 try { bomReport = BomNumbering.Renumber(app, data, s => { try { app.StatusBarText = s; } catch { } }, out posMap); }
                 catch (Exception ex) { bomReport = "Позиции BOM: ошибка — " + ex.Message; }
+                // После пересоздания членов iAssembly выноски на неактивных листах
+                // ещё показывают прежние номера. Обновляем виды до правки текстовых ссылок.
+                if (dwg != null && posMap != null && posMap.Count > 0)
+                {
+                    try
+                    {
+                        string warning = DrawingPosRefs.UpdateBalloonSheets(dwg, posMap,
+                            s => { try { app.StatusBarText = s; } catch { } });
+                        if (warning != null) bomReport += "\r\n" + warning;
+                    }
+                    catch (Exception ex) { bomReport += "\r\nНе удалось обновить выноски чертежа: " + ex.Message; }
+                }
             }
 
             bool created = dwg == null;
