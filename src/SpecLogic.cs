@@ -123,6 +123,24 @@ namespace GroupSpecB
             return BaseDesignation(data);
         }
 
+        // Приоритет у актуальной строки основного исполнения, затем у данных спецификации.
+        public static string MainDesignation(Execution main, List<Execution> rows, string fallback)
+        {
+            if (rows != null)
+            {
+                Execution best = null;
+                foreach (Execution row in rows)
+                {
+                    if (string.IsNullOrWhiteSpace(row.Designation)) continue;
+                    if (main != null && !string.IsNullOrEmpty(main.Member) && row.Member == main.Member)
+                        return row.Designation.Trim();
+                    if (best == null || CompareExecutions(row, best) < 0) best = row;
+                }
+                if (main == null && best != null) return best.Designation.Trim();
+            }
+            return main != null && !string.IsNullOrWhiteSpace(main.Designation) ? main.Designation.Trim() : fallback;
+        }
+
         public const string AsmDrawingKey = "auto:assembly-drawing";
 
         /// <summary>Порядок исполнений по обозначению: основное (без номера), «-01», «-02» …, затем исполнения

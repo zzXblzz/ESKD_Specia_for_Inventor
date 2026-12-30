@@ -399,6 +399,13 @@ static class UnitTests
                               Bom(main, Item("x", "АБВГ.1.1", "Деталь", Sections.Parts, "1")),
                               Bom(e1, Item("x", "АБВГ.1.1", "Деталь", Sections.Parts, "1")));
         Eq("АБВГ.100000.001", data.Executions[0].Designation, "основное исполнение — первая графа");
+        var rows = new List<Execution> {
+            new Execution { Member = "B", Designation = "АБВГ.100000.001-02" },
+            new Execution { Member = "A", Designation = "ИЗДЕЛИЕ" }
+        };
+        Eq("ИЗДЕЛИЕ", SpecLogic.MainDesignation(null, rows, "ДРУГОЕ"), "без спецификации выбирается основная строка");
+        Eq("АБВГ.100000.001-02", SpecLogic.MainDesignation(new Execution { Member = "B", Designation = "старое" }, rows, "ИЗДЕЛИЕ"), "полное обозначение из выбранной строки");
+        Eq("АБВГ.100000.001-01", SpecLogic.MainDesignation(e1, null, "активное"), "состояние модели из спецификации");
         Eq("–", data.Executions[0].Label, "подпись основного исполнения");
         Eq("01", data.Executions[1].Label, "подпись -01");
         Eq("02", data.Executions[2].Label, "подпись -02");

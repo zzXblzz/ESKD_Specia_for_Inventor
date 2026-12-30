@@ -144,23 +144,44 @@ namespace GroupSpecB
             catch { return ""; }
         }
 
-        /// <summary>Значение графы из 3D-модели. В фабрике iAssembly / iPart «Обозначение» — обозначение
-        /// активного члена (например, «…-01»), а в основной надписи нужно обозначение без номера исполнения.</summary>
-        static string ModelValue(Document model, TitleField f)
+        // Читаем таблицу без переключения активной строки или состояния сборки.
+        static string ModelValue(Document model, TitleField f, SpecData data)
         {
             string v = Value(model, f);
-            return f == Designation && IsFactory(model) ? SpecLogic.WithoutExecution(v) : v;
-        }
-
-        static bool IsFactory(Document d)
-        {
+            if (f != Designation || model == null) return v;
+            Execution main = data == null ? null : data.Executions.Find(e => e.Enabled);
             try
             {
-                if (d.DocumentType == DocumentTypeEnum.kAssemblyDocumentObject) return ((AssemblyDocument)d).ComponentDefinition.IsiAssemblyFactory;
-                if (d.DocumentType == DocumentTypeEnum.kPartDocumentObject) return ((PartDocument)d).ComponentDefinition.IsiPartFactory;
+                if (model.DocumentType == DocumentTypeEnum.kPartDocumentObject)
+                    return ((PartDocument)model).ComponentDefinition.IsiPartFactory ? SpecLogic.WithoutExecution(v) : v;
+                if (model.DocumentType != DocumentTypeEnum.kAssemblyDocumentObject) return v;
+                AssemblyDocument asm = (AssemblyDocument)model;
+                if (asm.ComponentDefinition.IsiAssemblyFactory)
+                    return SpecLogic.MainDesignation(main, BomCollector.DiscoverFromAssembly(asm), SpecLogic.WithoutExecution(v));
+
+                ModelStates states = BomCollector.StateFactory(asm).ComponentDefinition.ModelStates;
+                if (states.Count <= 1) return v;
+                string name = main == null ? null : main.Kind == BomCollector.KindState
+                    ? main.Member : BomCollector.StateOfPath(main.Path);
+                if (string.IsNullOrEmpty(name)) name = states[1].Name;
+                ModelStateTable table = states.ModelStateTable;
+                foreach (ModelStateTableColumn col in table.TableColumns)
+                {
+                    string h = col.Heading ?? "";
+                    if (!h.StartsWith("Part Number", StringComparison.OrdinalIgnoreCase) &&
+                        !h.StartsWith("Обозначение", StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (ModelStateTableRow row in table.TableRows)
+                        if (row.MemberName == name)
+                        {
+                            string pn = Convert.ToString(row[col.Index].Value).Trim();
+                            if (pn != "") return pn;
+                            break;
+                        }
+                }
+                if (states.ActiveModelState.Name == name && !asm.ComponentDefinition.IsModelStateMember) return v;
             }
-            catch { }
-            return false;
+            catch (Exception ex) { Log.Write("Обозначение основного исполнения", ex); }
+            return SpecLogic.MainDesignation(main, null, SpecLogic.WithoutExecution(v));
         }
 
         /// <summary>Записывает свойство (создаёт его и набор GOST Properties, если их нет).</summary>
@@ -176,15 +197,15 @@ namespace GroupSpecB
         }
 
         /// <summary>Значения граф: из 3D-модели; если там пусто — из чертежа; если пусто и там — по умолчанию.</summary>
-        public static TitleState Resolve(Document model, DrawingDocument dwg, SpecSettings s)
+        public static TitleState Resolve(Document model, DrawingDocument dwg, SpecData data)
         {
             TitleState st = new TitleState();
             foreach (TitleField f in All)
             {
-                string mv = ModelValue(model, f), dv = dwg != null ? Value((Document)dwg, f) : "";
+                string mv = ModelValue(model, f, data), dv = dwg != null ? Value((Document)dwg, f) : "";
                 if (mv != "") { st.Values[f.Key] = mv; st.Sources[f.Key] = TitleState.FromModel; }
                 else if (dv != "") { st.Values[f.Key] = dv; st.Sources[f.Key] = TitleState.FromDrawing; }
-                else { st.Values[f.Key] = s.GetTitleDefault(f.Key); st.Sources[f.Key] = TitleState.FromDefault; }
+                else { st.Values[f.Key] = data.Settings.GetTitleDefault(f.Key); st.Sources[f.Key] = TitleState.FromDefault; }
             }
             st.Values[CreationDate.Key] = DrawingDate(dwg);
             st.Sources[CreationDate.Key] = TitleState.FromDrawing;
@@ -199,10 +220,10 @@ namespace GroupSpecB
 
         /// <summary>Записывает значения граф в свойства чертежа: исправленные пользователем — как есть,
         /// остальные — по правилу «модель → чертёж → по умолчанию». Возвращает отчёт или null.</summary>
-        public static string FillDrawing(DrawingDocument dwg, Document model, SpecSettings s, TitleState edited)
+        public static string FillDrawing(DrawingDocument dwg, Document model, SpecData data, TitleState edited)
         {
             Document d = (Document)dwg;
-            TitleState now = Resolve(model, dwg, s);
+            TitleState now = Resolve(model, dwg, data);
             List<string> changed = new List<string>();
             List<string> errors = new List<string>();
             foreach (TitleField f in All)
@@ -318,10 +339,6 @@ namespace GroupSpecB
         public static Document ParentModel(Application app, SpecData data, DrawingDocument dwg, out bool opened)
         {
             opened = false;
-            if (data == null && dwg != null)
-            {
-                try { data = DrawingWriter.LoadData(dwg); } catch { data = null; }
-            }
             Document model = null;
             bool modelOpened = false;
             List<Execution> ex = data != null ? data.EnabledExecutions() : new List<Execution>();
@@ -344,14 +361,17 @@ namespace GroupSpecB
         public static void CopyFromFirstViewModel(Application app, DrawingDocument dwg)
         {
             bool opened;
-            Document p = ParentModel(app, null, dwg, out opened);
+            SpecData data = null;
+            try { data = DrawingWriter.LoadData(dwg); }
+            catch (Exception ex) { Log.Write("Чтение исполнений чертежа", ex); }
+            Document p = ParentModel(app, data, dwg, out opened);
             if (p == null) return;
             try
             {
                 Document d = (Document)dwg;
                 foreach (TitleField f in All)
                 {
-                    string mv = ModelValue(p, f);
+                    string mv = ModelValue(p, f, data);
                     if (mv == "" || mv == Value(d, f)) continue;
                     try { SetValue(d, f, mv); } catch (Exception ex) { Log.Write("Свойство чертежа «" + f.Label + "» при сохранении", ex); }
                 }

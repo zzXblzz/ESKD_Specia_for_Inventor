@@ -138,11 +138,11 @@ static class TestRunner
             {
                 bool mo;
                 Document model = SpecTitleBlock.ParentModel(app, data, dwg, out mo);
-                TitleState ts = SpecTitleBlock.Resolve(model, dwg, data.Settings);
+                TitleState ts = SpecTitleBlock.Resolve(model, dwg, data);
                 for (int i = 0; i < args.Length - 1; i++)
                     if (args[i] == "--tedit") { string[] kv = args[i + 1].Split(new[] { '=' }, 2); ts.SetByUser(kv[0], kv[1]); }
                 Console.WriteLine("TITLE model: " + (SpecTitleBlock.WriteModel(app, data, dwg, ts) ?? "ok"));
-                Console.WriteLine("TITLE drawing: " + (SpecTitleBlock.FillDrawing(dwg, model, data.Settings, ts) ?? "без изменений"));
+                Console.WriteLine("TITLE drawing: " + (SpecTitleBlock.FillDrawing(dwg, model, data, ts) ?? "без изменений"));
                 foreach (TitleField tf in SpecTitleBlock.All) Console.WriteLine("   " + tf.Label + " = " + SpecTitleBlock.Value((Document)dwg, tf) + "  [" + ts.Source(tf.Key) + (ts.Edited.Contains(tf.Key) ? ", исправлено" : "") + "]");
                 if (mo && model != null) model.Close(true);
             }
@@ -223,7 +223,7 @@ static class TestRunner
     {
         bool mo;
         Document model = SpecTitleBlock.ParentModel(app, data, dwg, out mo);
-        TitleState ts = SpecTitleBlock.Resolve(model, dwg, data.Settings);
+        TitleState ts = SpecTitleBlock.Resolve(model, dwg, data);
         if (mo && model != null) model.Close(true);
         return ts;
     }

@@ -202,7 +202,7 @@ namespace GroupSpecB
             {
                 bool mOpened;
                 Document model = SpecTitleBlock.ParentModel(app, data, dwg, out mOpened);
-                try { titleState = SpecTitleBlock.Resolve(model, dwg, data.Settings); }
+                try { titleState = SpecTitleBlock.Resolve(model, dwg, data); }
                 finally { if (mOpened && model != null) try { model.Close(true); } catch { } }
             }
             EditorForm form = new EditorForm(data, session.Refresh, session.SaveToModel, titleState);
@@ -273,7 +273,7 @@ namespace GroupSpecB
                 Document model = SpecTitleBlock.ParentModel(app, data, dwg, out mOpened);
                 try
                 {
-                    string r = SpecTitleBlock.FillDrawing(dwg, model, data.Settings, titleState);
+                    string r = SpecTitleBlock.FillDrawing(dwg, model, data, titleState);
                     if (r != null && r.Contains("Не заполнено")) titleReport = (titleReport == null ? "" : titleReport + "\r\n") + r;
                 }
                 finally { if (mOpened && model != null) try { model.Close(true); } catch { } }

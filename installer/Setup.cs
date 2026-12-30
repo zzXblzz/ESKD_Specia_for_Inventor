@@ -7,13 +7,13 @@ using System.Xml;
 
 [assembly: AssemblyTitle("Спецификация ГОСТ для Autodesk Inventor 2026")]
 [assembly: AssemblyProduct("ESKD Specia SchlosserV")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1")]
 
 class Setup
 {
     const string Name = "ESKD_Specia_SchlosserV";
-    const string Caption = Name + " v1.1.0 — Inventor 2026";
+    const string Caption = Name + " v1.1.1 — Inventor 2026";
 
     static Stream Resource(string name)
     {
