@@ -32,6 +32,7 @@ static class UnitTests
         Run("Позиции и резерв между разделами", Positions);
         Run("Перенумерация объединённых строк BOM", PhantomBom);
         Run("Сверка полной таблицы iAssembly", FactoryMatches);
+        Run("Дубли подлокотников и ссылки на позиции", DuplicateArmrests);
         Run("Отметки позиций на чертеже", BalloonMarks);
         Run("Документация из BOM и применяемость", Documentation);
         Run("Варианты одной детали по возрастанию обозначения", VariantOrder);
@@ -135,7 +136,7 @@ static class UnitTests
         Eq(null, one[0], "строки вне выбранных исполнений пропускаются");
         one[0] = "17";
         positions.ResolveExport(test, new[] { "70" }, missing, one);
-        Eq("17", one[0], "связь по файлу имеет приоритет");
+        Eq("35", one[0], "обозначение имеет приоритет перед чужим файлом");
         bool rejected = false;
         try { positions.ResolveExport(test, new[] { "9" }, missing, one); }
         catch (InvalidOperationException) { rejected = true; }
@@ -161,21 +162,58 @@ static class UnitTests
         string[] numbers = { "69", "35", "71" };
         string[] result;
         BomPositions positions = new BomPositions(data);
-        Check(positions.FactoryMatches(lines, numbers, out result), "вся таблица совпадает, включая документ без позиции");
+        Check(positions.TryFactoryPositions(lines, numbers, out result), "вся таблица совпадает, включая документ без позиции");
         Eq("69,35,", string.Join(",", result), "проверка блокировок в порядке BOM, без служебного номера");
         item.Pos = "36";
-        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "смена позиции требует перенумерации по исполнениям");
+        Check(new BomPositions(data).TryFactoryPositions(lines, numbers, out result) && result[1] == "36",
+              "однозначная смена позиции не требует переключения исполнений");
         item.Pos = "35";
         lines[2] = "35\t100.32.16.00.00-02\tПрофиль";
-        Check(!positions.FactoryMatches(lines, numbers, out result), "подмена исполнения не даёт пропустить проверку");
+        Check(!positions.TryFactoryPositions(lines, numbers, out result), "подмена исполнения не даёт пропустить проверку");
         lines[2] = "35\t\tВинт М6х16";
-        Check(!positions.FactoryMatches(lines, numbers, out result), "повтор в выгрузке требует полного обхода");
+        Check(!positions.TryFactoryPositions(lines, numbers, out result), "повтор в выгрузке требует полного обхода");
         lines[2] = "35\t100.32.16.00.00-01\tПрофиль";
         data.Rows.Add(new SpecRow { Source = RowSource.Bom, Key = "extra", Name = "Гайка", Pos = "70" });
-        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "не все строки спецификации попали в выгрузку");
+        Check(!new BomPositions(data).TryFactoryPositions(lines, numbers, out result), "не все строки спецификации попали в выгрузку");
         data.Rows.RemoveAt(data.Rows.Count - 1);
         doc.Designation = item.Designation;
-        Check(!new BomPositions(data).FactoryMatches(lines, numbers, out result), "дубли в спецификации требуют полного обхода");
+        Check(!new BomPositions(data).TryFactoryPositions(lines, numbers, out result), "дубли в спецификации требуют полного обхода");
+    }
+
+    static void DuplicateArmrests()
+    {
+        Execution e = Exec("А");
+        SpecRow left = new SpecRow { Source = RowSource.Bom, Key = "left", Designation = "100.32.11.00.00-04",
+            Pos = "31", Name = "Подлокотник", Qty = { new QtyEntry(e.Key, "1") } };
+        SpecRow fixedLeft = new SpecRow { Source = RowSource.Bom, Key = "fixed", Designation = "100.32.11.00.00-06",
+            Pos = "33", Name = "Подлокотник", Qty = { new QtyEntry(e.Key, "1") } };
+        SpecData data = new SpecData { Executions = { e }, Rows = { left, fixedLeft } };
+        string[] lines = { "Номер\tОбозначение\tОписание", "33\t100.32.11.00.00-06\tПодлокотник", "33\t100.32.11.00.00-04\tПодлокотник" };
+        string[] original = { "33", "33" }, desired;
+        var index = new BomPositions(data);
+        Check(index.TryFactoryPositions(lines, original, out desired), "два номера 33 различаются по обозначению");
+        Eq("33,31", string.Join(",", desired), "исправляется именно обычный подлокотник");
+        desired = new[] { "31", "31" };
+        index.ResolveExport(lines, original, null, desired);
+        Eq("33,31", string.Join(",", desired), "одинаковый файл активного члена не подменяет обозначения");
+        var marks = new DrawingPositions(data);
+        marks.Add(left.Key, "33", "Лист 4", e.Key, "33", null, fixedLeft.Designation);
+        marks.Add(left.Key, "33", "Лист 4", e.Key, "33", null, left.Designation);
+        string tip;
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, fixedLeft, out tip), "33 найдена при ошибочной ссылке на файл 31");
+        Eq(PositionStatus.Mismatch, DrawingPositions.Status(marks, left, out tip), "пока 31 на чертеже показана как 33, она жёлтая");
+        marks = new DrawingPositions(data);
+        marks.Add(left.Key, "33", "Лист 4", e.Key, "33", null, fixedLeft.Designation);
+        marks.Add(left.Key, "31", "Лист 4", e.Key, "31", null, left.Designation);
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, left, out tip), "после перенумерации 31 зелёная");
+        Eq(PositionStatus.Found, DrawingPositions.Status(marks, fixedLeft, out tip), "после перенумерации 33 зелёная");
+        var changes = new BomNumberChanges();
+        changes.Add("9", "7"); changes.Add("9", "9");
+        changes.Add("33", "33"); changes.Add("33", "31"); changes.Add("33", "33");
+        changes.Add("73", "30"); changes.Add("73", "30");
+        Check(changes.Changed.SetEquals(new[] { "9", "33", "73" }), "обновляются выноски всех изменившихся номеров");
+        Check(changes.Ambiguous.SetEquals(new[] { "9", "33" }), "неоднозначность не зависит от порядка строк");
+        Check(changes.TextMap.Count == 1 && changes.TextMap["73"] == "30", "только однозначная замена в тексте");
     }
 
     static void SplitExecution()

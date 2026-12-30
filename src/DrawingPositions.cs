@@ -41,23 +41,21 @@ namespace GroupSpecB
             return key != null && byKey.TryGetValue(key, out row) ? row : null;
         }
 
-        // У iAssembly строка DrawingBOM может вернуть файл из другого исполнения фабрики.
-        // Сначала проверяем состав вида, затем путь от сборки к геометрии под стрелкой.
+        // В iAssembly две разные строки могут возвращать один файл активного члена,
+        // даже если обе детали входят в состав вида. Сначала сверяем обозначение.
         SpecRow Resolve(string key, string view, string item, Func<List<string>> path, string designation)
         {
             Execution exec;
             executions.TryGetValue(view ?? "", out exec);
-            SpecRow row = Find(key);
-            if (row != null && (exec == null || row.GetQty(exec.Key) != "")) return row;
-            // У поднятой через фантом строки могут отсутствовать и файл, и геометрия
-            // выноски. Обозначение DrawingBOM остаётся доступным даже при OverrideValue.
-            if (string.IsNullOrEmpty(key) && !string.IsNullOrWhiteSpace(designation))
+            if (!string.IsNullOrWhiteSpace(designation))
             {
                 string id = BomPositions.Identity(designation, null);
                 SpecRow component;
                 if (id != null && byDesignation.TryGetValue(id, out component) && component != null &&
                     (exec == null || component.GetQty(exec.Key) != "")) return component;
             }
+            SpecRow row = Find(key);
+            if (row != null && (exec == null || row.GetQty(exec.Key) != "")) return row;
             if (path != null)
             {
                 foreach (string file in path())

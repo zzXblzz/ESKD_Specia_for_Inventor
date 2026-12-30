@@ -25,28 +25,19 @@ namespace GroupSpecB
             return Renumber(app, data, progress, out posMap);
         }
 
-        /// <summary>То же; posMap — какие номера позиций BOM поменялись (старый → новый), для ссылок «поз.»
-        /// на листах чертежа. Если в разных сборках один старый номер получил разные новые, берётся
-        /// первая сборка (базовое исполнение), расхождение — в отчёте.</summary>
+        /// <summary>Для текстовых ссылок «поз.» возвращаются только однозначные замены.</summary>
         public static string Renumber(Application app, SpecData data, Action<string> progress, out Dictionary<string, string> posMap)
         {
-            map = new Dictionary<string, string>();
-            mapConflicts = new Dictionary<string, List<string>>();
-            try { return RenumberAll(app, data, progress); }
-            finally
-            {
-                posMap = new Dictionary<string, string>();
-                foreach (KeyValuePair<string, string> p in map) if (p.Key != p.Value) posMap[p.Key] = p.Value;
-                map = null; mapConflicts = null;
-            }
+            HashSet<string> changedNumbers;
+            return Renumber(app, data, progress, out posMap, out changedNumbers);
         }
 
-        // старый номер → новый за время Renumber (метод вызывается из одного потока — команды Inventor)
-        static Dictionary<string, string> map;
-        static Dictionary<string, List<string>> mapConflicts;
-
-        static string RenumberAll(Application app, SpecData data, Action<string> progress)
+        public static string Renumber(Application app, SpecData data, Action<string> progress,
+                                      out Dictionary<string, string> posMap, out HashSet<string> changedNumbers)
         {
+            BomNumberChanges result = new BomNumberChanges();
+            posMap = result.TextMap;
+            changedNumbers = result.Changed;
             BomPositions positions = new BomPositions(data);
             List<string> notes = new List<string>();
             List<Target> targets = CollectTargets(app, data, notes);
@@ -57,7 +48,7 @@ namespace GroupSpecB
                 try
                 {
                     bool changed;
-                    int n = RenumberTarget(app, t, positions, notes, out changed);
+                    int n = RenumberTarget(app, t, positions, result, notes, out changed);
                     changedRows += n;
                     if (changed) docs++; else unchanged++;
                 }
@@ -66,9 +57,9 @@ namespace GroupSpecB
             string rep = "Позиции BOM: перенумеровано сборок — " + docs +
                          (unchanged > 0 ? ", уже совпадали — " + unchanged : "") +
                          ", строк BOM с номером из спецификации — " + changedRows + ".";
-            foreach (KeyValuePair<string, List<string>> c in mapConflicts)
-                notes.Add("Номер позиции " + c.Key + " в разных сборках стал разным (" + string.Join(", ", c.Value) +
-                          ") — в ссылках «поз.» на листах взят " + map[c.Key] + ".");
+            if (result.Ambiguous.Count > 0 && data.Settings.UpdatePosRefs)
+                notes.Add("Одному старому номеру соответствуют разные позиции. Проверьте текстовые ссылки «поз.» " +
+                          "на номера " + string.Join(", ", result.Ambiguous) + " вручную. Эти ссылки сохранены без изменений.");
             if (notes.Count > 0) rep += "\r\n" + string.Join("\r\n", notes);
             return rep;
         }
@@ -131,7 +122,8 @@ namespace GroupSpecB
             return order;
         }
 
-        static int RenumberTarget(Application app, Target t, BomPositions positions, List<string> notes, out bool changed)
+        static int RenumberTarget(Application app, Target t, BomPositions positions, BomNumberChanges result,
+                                  List<string> notes, out bool changed)
         {
             changed = false;
             bool opened;
@@ -203,7 +195,7 @@ namespace GroupSpecB
                 }
 
                 // Ссылки на чертеже меняем только по завершённой транзакции.
-                foreach (var pair in changes) Remember(pair.Key, pair.Value);
+                foreach (var pair in changes) result.Add(pair.Key, pair.Value);
                 if (!changed)
                 {
                     // номера уже совпадают со спецификацией: не сохраняем сборку и не пересоздаём члены iAssembly
@@ -246,35 +238,30 @@ namespace GroupSpecB
             BOMView view = StructuredView(bom);
             List<BOMRow> rows = StructuredRows(view);
             string[] desired = new string[rows.Count];
-            HashSet<int> missing = new HashSet<int>();
-            Collect(rows, desired, false, positions, missing);
-            return Apply(view, rows, desired, positions, missing, changes, out changed);
+            Collect(rows, desired, positions, null);
+            return ResolveAndApply(view, rows, desired, positions, null, changes, out changed);
         }
 
-        // Если все исполнения включены и все номера уже стоят и закреплены, не
-        // переключаем активный член. Переключение само помечает виды для пересчёта.
-        // Освобождаем обёртки вида и строк перед обычным обходом при несовпадении.
+        // Если включены все исполнения, однозначная общая таблица даёт номера
+        // и для неактивных членов. Не переключаем их даже при исправлении дублей.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static bool CheckFactory(BOM bom, BomPositions positions, List<KeyValuePair<string, string>> changes, out int count)
+        static bool TryNumberFactory(BOM bom, BomPositions positions, List<KeyValuePair<string, string>> changes,
+                                     out int count, out bool changed)
         {
             count = 0;
+            changed = false;
+            BOMView view = StructuredView(bom);
+            List<BOMRow> rows = StructuredRows(view);
+            string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
+            string[] matched;
             try
             {
-                BOMView view = StructuredView(bom);
-                List<BOMRow> rows = StructuredRows(view);
-                string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
-                string[] matched;
-                if (!positions.FactoryMatches(ExportRows(view), original, out matched)) return false;
-                for (int i = 0; i < rows.Count; i++)
-                {
-                    if (matched[i] == null) continue;
-                    if (!rows[i].ItemNumberLocked) return false;
-                    count++;
-                }
-                foreach (string number in original) changes.Add(new KeyValuePair<string, string>(number, number));
-                return true;
+                if (!positions.TryFactoryPositions(ExportRows(view), original, out matched)) return false;
             }
             catch (Exception ex) { Log.Write("Сверка BOM фабрики, переход к обходу исполнений", ex); return false; }
+            // Ошибка записи должна прервать транзакцию, повторять её другим способом нельзя.
+            count = Apply(rows, original, matched, changes, out changed);
+            return true;
         }
 
         /// <summary>Фабрика iAssembly: в её BOM есть строки для компонентов всех членов (замена по таблице,
@@ -290,16 +277,12 @@ namespace GroupSpecB
             Dictionary<string, iAssemblyTableRow> table = new Dictionary<string, iAssemblyTableRow>();
             foreach (iAssemblyTableRow row in f.TableRows) table[row.MemberName] = row;
             int count;
-            if (members.Count > 1 && new HashSet<string>(members).SetEquals(table.Keys) &&
-                CheckFactory(cd.BOM, positions, changes, out count))
-            {
-                changed = false;
-                return count;
-            }
+            if (new HashSet<string>(members).SetEquals(table.Keys) &&
+                TryNumberFactory(cd.BOM, positions, changes, out count, out changed)) return count;
             iAssemblyTableRow def = f.DefaultRow;
             iAssemblyTableRow active = def;
             string[] desired = null;
-            HashSet<int> missing = new HashSet<int>();
+            HashSet<int> included = new HashSet<int>();
             try
             {
                 foreach (string m in members)
@@ -312,7 +295,7 @@ namespace GroupSpecB
                         BomCollector.ReleaseBomReferences();
                         f.DefaultRow = row; active = row; asm.Update();
                     }
-                    CollectFrom(cd.BOM, ref desired, positions, missing, m);
+                    CollectFrom(cd.BOM, ref desired, positions, included, m);
                 }
             }
             finally
@@ -322,18 +305,18 @@ namespace GroupSpecB
             BOMView view = StructuredView(cd.BOM);
             List<BOMRow> rows = StructuredRows(view);
             if (desired == null || desired.Length != rows.Count) throw new Exception("не удалось сверить состав BOM фабрики");
-            return Apply(view, rows, desired, positions, missing, changes, out changed);
+            return ResolveAndApply(view, rows, desired, positions, included, changes, out changed);
         }
 
         /// <summary>Номера для строк BOM текущего члена фабрики. Обёртки строк живут только внутри метода,
         /// чтобы их можно было освободить перед сменой члена.</summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static void CollectFrom(BOM bom, ref string[] desired, BomPositions positions, HashSet<int> missing, string where)
+        static void CollectFrom(BOM bom, ref string[] desired, BomPositions positions, HashSet<int> included, string where)
         {
             List<BOMRow> rows = StructuredRows(StructuredView(bom));
             if (desired == null) desired = new string[rows.Count];
             else if (desired.Length != rows.Count) throw new Exception("состав BOM фабрики меняется при смене члена (" + where + ")");
-            Collect(rows, desired, true, positions, missing);
+            Collect(rows, desired, positions, included);
         }
 
         static BOMView StructuredView(BOM bom)
@@ -349,25 +332,25 @@ namespace GroupSpecB
             return rows;
         }
 
-        /// <summary>Номера из спецификации для ещё не назначенных строк (activeOnly — только строки
-        /// с ненулевым количеством). Несколько строк BOM, слитых в одну позицию спецификации (тот же
-        /// компонент в разных строках, одинаковое наименование без обозначения), получают один номер —
-        /// Inventor допускает повторяющиеся номера позиций.</summary>
-        static void Collect(List<BOMRow> rows, string[] desired, bool activeOnly, BomPositions positions, HashSet<int> missing)
+        /// <summary>Собираем запасные привязки по файлу и индексы строк, входящих
+        /// хотя бы в одно из выбранных исполнений фабрики.</summary>
+        static void Collect(List<BOMRow> rows, string[] desired, BomPositions positions, HashSet<int> included)
         {
             for (int i = 0; i < rows.Count; i++)
             {
                 if (desired[i] != null) continue;
-                if (activeOnly) { try { if (rows[i].ItemQuantity == 0) continue; } catch { } }
+                if (included != null)
+                {
+                    if (rows[i].ItemQuantity == 0) continue;
+                    included.Add(i);
+                }
                 string key = BomCollector.RowKey(rows[i]);
-                if (positions.TryByFile(key, out desired[i])) missing.Remove(i);
-                else if (rows[i].Merged || rows[i].Promoted || rows[i].RolledUp) missing.Add(i);
+                positions.TryByFile(key, out desired[i]);
             }
         }
 
-        // У объединённых строк, поднятых через фантомные сборки, ComponentDefinitions[1]
-        // может возвращать E_FAIL. Сам Inventor при этом выводит обозначение в таблице BOM.
-        // Выгружаем вид один раз после восстановления исходного члена, до изменения номеров.
+        // В отличие от ComponentDefinitions[1], общая таблица содержит обозначения
+        // всех исполнений, включая поднятые из фантомных сборок строки.
         static string[] ExportRows(BOMView view)
         {
             string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GroupSpecB-" + Guid.NewGuid().ToString("N") + ".txt");
@@ -382,12 +365,18 @@ namespace GroupSpecB
             }
         }
 
-        static int Apply(BOMView view, List<BOMRow> rows, string[] desired, BomPositions positions, HashSet<int> missing,
+        static int ResolveAndApply(BOMView view, List<BOMRow> rows, string[] desired, BomPositions positions, HashSet<int> included,
+                                   List<KeyValuePair<string, string>> changes, out bool changed)
+        {
+            string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
+            positions.ResolveExport(ExportRows(view), original, included, desired);
+            return Apply(rows, original, desired, changes, out changed);
+        }
+
+        static int Apply(List<BOMRow> rows, string[] original, string[] desired,
                          List<KeyValuePair<string, string>> changes, out bool changed)
         {
             changed = false;
-            string[] original = rows.ConvertAll(r => r.ItemNumber).ToArray();
-            if (missing.Count > 0) positions.ResolveExport(ExportRows(view), original, missing, desired);
             string[] plan = BomPositions.Plan(original, desired);
             int count = 0;
             for (int i = 0; i < rows.Count; i++)
@@ -420,15 +409,5 @@ namespace GroupSpecB
             return count;
         }
 
-        static void Remember(string old, string now)
-        {
-            if (map == null || string.IsNullOrEmpty(old) || string.IsNullOrEmpty(now)) return;
-            string was;
-            if (!map.TryGetValue(old, out was)) { map[old] = now; return; }
-            if (was == now) return;
-            List<string> c;
-            if (!mapConflicts.TryGetValue(old, out c)) { c = new List<string> { was }; mapConflicts[old] = c; }
-            if (!c.Contains(now)) c.Add(now);
-        }
     }
 }

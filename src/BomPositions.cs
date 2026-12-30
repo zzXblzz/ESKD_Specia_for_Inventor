@@ -4,8 +4,8 @@ using System.Text;
 
 namespace GroupSpecB
 {
-    /// <summary>Основная связь со спецификацией — файл. Для строк без доступного
-    /// компонента используем свойства строки из структурированного вида Inventor.</summary>
+    /// <summary>Сопоставление по полному обозначению строки структурированного BOM.
+    /// Файл активного члена iAssembly служит только запасным ключом.</summary>
     internal sealed class BomPositions
     {
         readonly Dictionary<string, string> files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -89,9 +89,9 @@ namespace GroupSpecB
             return ids;
         }
 
-        // Быстрая сверка только при взаимно однозначном соответствии ВСЕХ строк,
-        // включая документацию. Неполные данные требуют обхода членов iAssembly.
-        public bool FactoryMatches(string[] lines, string[] original, out string[] matched)
+        // При полном взаимно однозначном соответствии можно и сверить, и исправить
+        // номера без переключения членов. Старые номера могут дублироваться.
+        public bool TryFactoryPositions(string[] lines, string[] original, out string[] matched)
         {
             matched = null;
             if (!unique || factory.Count != original.Length || factory.Count == 0) return false;
@@ -102,21 +102,27 @@ namespace GroupSpecB
             {
                 if (ids[i] == null || !seen.Add(ids[i]) || !factory.TryGetValue(ids[i], out desired[i])) return false;
             }
-            string[] plan = Plan(original, desired);
-            for (int i = 0; i < plan.Length; i++) if (plan[i] != original[i]) return false;
             matched = desired;
             return true;
         }
 
-        public void ResolveExport(string[] lines, string[] original, HashSet<int> missing, string[] desired)
+        public void ResolveExport(string[] lines, string[] original, HashSet<int> active, string[] desired)
         {
             string[] ids = ExportIdentities(lines, original);
             for (int i = 0; i < ids.Length; i++)
             {
-                if (!missing.Contains(i) || desired[i] != null) continue;
+                if (active != null && !active.Contains(i)) continue;
                 string id = ids[i];
                 string pos;
-                if (id == null || !properties.TryGetValue(id, out pos)) continue;
+                if (id == null) continue;
+                // У изделия без обозначения сначала используем известный файл.
+                // Одинаковое название у разных исполнений само по себе ничего не доказывает.
+                if (id.StartsWith("N:") && desired[i] != null) continue;
+                if (!properties.TryGetValue(id, out pos))
+                {
+                    if (factory.ContainsKey(id)) desired[i] = null; // исключено или без позиции
+                    continue;
+                }
                 if (pos == null)
                     throw new InvalidOperationException("для строки BOM " + original[i] + " найдено несколько позиций спецификации");
                 desired[i] = pos;
@@ -143,6 +149,27 @@ namespace GroupSpecB
                 plan[i] = next.ToString();
             }
             return plan;
+        }
+    }
+
+    /// <summary>Один прежний номер может остаться на одной детали и измениться у
+    /// другой. Обновляем обе выноски по связям, не угадываем номер в обычном тексте.</summary>
+    internal sealed class BomNumberChanges
+    {
+        readonly Dictionary<string, string> first = new Dictionary<string, string>();
+        public readonly HashSet<string> Changed = new HashSet<string>();
+        public readonly HashSet<string> Ambiguous = new HashSet<string>();
+        public readonly Dictionary<string, string> TextMap = new Dictionary<string, string>();
+
+        public void Add(string old, string number)
+        {
+            if (string.IsNullOrEmpty(old) || string.IsNullOrEmpty(number)) return;
+            if (old != number) Changed.Add(old);
+            string prior;
+            if (!first.TryGetValue(old, out prior)) first.Add(old, number);
+            else if (prior != number) Ambiguous.Add(old);
+            if (Ambiguous.Contains(old)) TextMap.Remove(old);
+            else if (old != number) TextMap[old] = number;
         }
     }
 }

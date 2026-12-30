@@ -245,15 +245,16 @@ namespace GroupSpecB
             Dictionary<string, string> posMap = null;
             if (data.Settings.RenumberAssemblyBom)
             {
-                try { bomReport = BomNumbering.Renumber(app, data, s => { try { app.StatusBarText = s; } catch { } }, out posMap); }
+                HashSet<string> changedNumbers = null;
+                try { bomReport = BomNumbering.Renumber(app, data, s => { try { app.StatusBarText = s; } catch { } }, out posMap, out changedNumbers); }
                 catch (Exception ex) { bomReport = "Позиции BOM: ошибка — " + ex.Message; }
                 // После пересоздания членов iAssembly выноски на неактивных листах
                 // ещё показывают прежние номера. Обновляем виды до правки текстовых ссылок.
-                if (dwg != null && posMap != null && posMap.Count > 0)
+                if (dwg != null && changedNumbers != null && changedNumbers.Count > 0)
                 {
                     try
                     {
-                        string warning = DrawingPosRefs.UpdateBalloonSheets(dwg, posMap,
+                        string warning = DrawingPosRefs.UpdateBalloonSheets(dwg, changedNumbers,
                             s => { try { app.StatusBarText = s; } catch { } });
                         if (warning != null) bomReport += "\r\n" + warning;
                     }

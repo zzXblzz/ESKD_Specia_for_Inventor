@@ -14,6 +14,7 @@ namespace GroupSpecB
         {
             if (dwg == null) return null;
             DrawingPositions result = new DrawingPositions(data);
+            var columns = new Dictionary<DrawingBOM, int>();
             try
             {
                 bool checkViews = afterSave && dwg.RequiresUpdate;
@@ -31,7 +32,7 @@ namespace GroupSpecB
                             sheet.Update();
                         }
                         string name = sheet.Name;
-                        foreach (Balloon balloon in sheet.Balloons) ReadBalloon(balloon, name, result);
+                        foreach (Balloon balloon in sheet.Balloons) ReadBalloon(balloon, name, result, columns);
                     }
                     catch (Exception ex) { result.Incomplete = true; Log.Write("Выноски листа", ex); }
                 }
@@ -40,7 +41,7 @@ namespace GroupSpecB
             return result;
         }
 
-        static bool NeedsBalloonUpdate(Sheet sheet, IDictionary<string, string> changes)
+        static bool NeedsBalloonUpdate(Sheet sheet, ICollection<string> changes)
         {
             foreach (Balloon balloon in sheet.Balloons)
                 foreach (BalloonValueSet value in balloon.BalloonValueSets)
@@ -48,7 +49,7 @@ namespace GroupSpecB
                     string old = value.Value;
                     if (string.IsNullOrWhiteSpace(old)) continue;
                     old = old.Trim();
-                    if (changes != null && !changes.ContainsKey(old)) continue;
+                    if (changes != null && !changes.Contains(old)) continue;
                     if (value.Static || !string.IsNullOrEmpty(value.OverrideValue)) continue;
                     // При обновлении одного листа Inventor может сразу обновить все
                     // выноски общей DrawingBOM. В том числе при обмене номеров местами.
@@ -64,7 +65,7 @@ namespace GroupSpecB
 
         /// <summary>Обновляем только листы с выносками изменённых позиций. Полное
         /// обновление большого чертежа перестраивает в том числе не связанные с ними виды.</summary>
-        public static string UpdateBalloonSheets(DrawingDocument dwg, IDictionary<string, string> changes, Action<string> progress)
+        public static string UpdateBalloonSheets(DrawingDocument dwg, ICollection<string> changes, Action<string> progress)
         {
             if (dwg == null || changes == null || changes.Count == 0) return null;
             List<string> errors = new List<string>();
@@ -109,11 +110,11 @@ namespace GroupSpecB
             return keys;
         }
 
-        static string DrawingDesignation(DrawingBOMRow row)
+        static int DesignationColumn(DrawingBOM table)
         {
             // Колонки зависят от шаблона и языка Inventor. Находим свойство Part Number по ID.
             int i = 0;
-            foreach (DrawingBOMColumn column in row.Parent.DrawingBOMColumns)
+            foreach (DrawingBOMColumn column in table.DrawingBOMColumns)
             {
                 i++;
                 if (column.PropertyType != PropertyTypeEnum.kFileProperty) continue;
@@ -122,12 +123,12 @@ namespace GroupSpecB
                 column.GetFilePropertyId(out set, out id);
                 if (id == (int)PropertiesForDesignTrackingPropertiesEnum.kPartNumberDesignTrackingProperties &&
                     string.Equals(set, "{32853F0F-3444-11D1-9E93-0060B03C1CA6}", StringComparison.OrdinalIgnoreCase))
-                    return row[i].Value;
+                    return i;
             }
-            return null;
+            return 0;
         }
 
-        static void ReadBalloon(Balloon balloon, string sheet, DrawingPositions result)
+        static void ReadBalloon(Balloon balloon, string sheet, DrawingPositions result, Dictionary<DrawingBOM, int> columns)
         {
             try
             {
@@ -151,8 +152,17 @@ namespace GroupSpecB
                             DrawingBOMRow row = value.ReferencedRow;
                             if (row != null && !row.Custom)
                             {
+                                // Название и порядок столбцов общие для всех выносок этой таблицы.
+                                try
+                                {
+                                    DrawingBOM table = row.Parent;
+                                    int column;
+                                    if (!columns.TryGetValue(table, out column))
+                                        columns[table] = column = DesignationColumn(table);
+                                    if (column > 0) designation = row[column].Value;
+                                }
+                                catch { } // свойства могут отсутствовать в шаблоне
                                 key = BomCollector.RowKey(row.BOMRow);
-                                if (key == null) designation = DrawingDesignation(row);
                             }
                         }
                         catch { }   // номер остаётся доступен и без ссылки на строку BOM
